@@ -482,7 +482,7 @@ class TextCastServer:
                         items = self.recv_manifest.get("items", [])
                         item_name = items[self.recv_file_index]["relativePath"] if self.recv_file_index < len(items) else ""
                         self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
-                            self.recv_bytes_total, self.recv_manifest["totalBytes"], item_name, speed
+                            self.recv_bytes_total, self.recv_manifest["totalBytes"], item_name, speed, "receiving"
                         )
 
                 if len(self.connected_clients) > 1:
@@ -498,6 +498,16 @@ class TextCastServer:
             if isinstance(raw_message, str):
                 trimmed = raw_message.strip()
 
+                # Keepalive heartbeat from mobile app
+                if trimmed == "__TEXTCAST_PING__":
+                    try:
+                        await sender_ws.send("__TEXTCAST_PONG__")
+                    except Exception:
+                        pass
+                    return
+                if trimmed == "__TEXTCAST_PONG__":
+                    return
+
                 if trimmed.startswith("{") and '"FILE_OFFER"' in trimmed:
                     try:
                         manifest = json.loads(trimmed)
@@ -509,7 +519,7 @@ class TextCastServer:
                         accept_msg = json.dumps({"cmd": "FILE_ACCEPT", "transferId": manifest.get("transferId", "")})
                         await sender_ws.send(accept_msg)
                         self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
-                            0, manifest.get("totalBytes", 1), f"Incoming {manifest.get('totalFiles')} item(s)...", 0.0
+                            0, manifest.get("totalBytes", 1), f"Incoming {manifest.get('totalFiles')} item(s)...", 0.0, "receiving"
                         )
                     except Exception as e:
                         self.ui_callbacks["log"](f"Error accepting file offer: {e}")
@@ -755,7 +765,7 @@ class TextCastServer:
                         now = time.time()
                         if now - last_ui_t >= 0.25:
                             speed = (overall_bytes / (1024 * 1024)) / (now - start_t) if (now - start_t) > 0 else 0.0
-                            self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(overall_bytes, total_bytes, rel_path, speed)
+                            self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(overall_bytes, total_bytes, rel_path, speed, "sending")
                             last_ui_t = now
                         await asyncio.sleep(0)
 
@@ -850,7 +860,14 @@ class TextCastServer:
             await asyncio.sleep(0.3)
 
     async def _async_main(self):
-        async with websockets.serve(self.register_client, "0.0.0.0", WS_PORT):
+        async with websockets.serve(
+            self.register_client,
+            "0.0.0.0",
+            WS_PORT,
+            ping_interval=25,
+            ping_timeout=60,
+            close_timeout=10,
+        ):
             self.ui_callbacks["log"](f"[*] WebSocket server listening on ws://{self.local_ip}:{WS_PORT}")
             self.ui_callbacks["log"](f"[*] UDP Wi-Fi discovery active on port {DISCOVERY_PORT}")
             self.ui_callbacks["log"]("[*] Zero-compression binary streaming active")
@@ -880,6 +897,205 @@ class TextCastServer:
         self.stop_event.set()
         if self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+class TransferPopup:
+    """Blip-style floating corner popup showing live send/receive file transfer progress."""
+    def __init__(self, root: tk.Tk, on_cancel, on_open_downloads):
+        self.root = root
+        self.on_cancel = on_cancel
+        self.on_open_downloads = on_open_downloads
+        self.win = None
+        self.hide_after_id = None
+        self.direction_var = tk.StringVar(value="↑ Sending to Phone")
+        self.file_var = tk.StringVar(value="Preparing...")
+        self.meta_var = tk.StringVar(value="0%")
+        self.pct_var = tk.StringVar(value="0%")
+        self.status_color = "#00ADB5"
+
+    def _ensure_window(self):
+        if self.win is not None and self.win.winfo_exists():
+            return
+
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg="#1E2030", highlightbackground="#00ADB5", highlightthickness=1)
+
+        width, height = 350, 146
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        x = max(12, sw - width - 18)
+        y = max(12, sh - height - 64)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+
+        self.card = tk.Frame(win, bg="#1E2030", padx=14, pady=10)
+        self.card.pack(fill="both", expand=True)
+
+        top = tk.Frame(self.card, bg="#1E2030")
+        top.pack(fill="x")
+
+        self.dir_lbl = tk.Label(
+            top,
+            textvariable=self.direction_var,
+            font=("Segoe UI", 9, "bold"),
+            fg="#00ADB5",
+            bg="#1E2030",
+        )
+        self.dir_lbl.pack(side="left")
+
+        close_btn = tk.Button(
+            top,
+            text="×",
+            font=("Segoe UI", 11, "bold"),
+            bg="#1E2030",
+            fg="#9AA0B8",
+            activebackground="#2E3352",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=4,
+            pady=0,
+            cursor="hand2",
+            command=self.hide,
+        )
+        close_btn.pack(side="right")
+
+        self.file_lbl = tk.Label(
+            self.card,
+            textvariable=self.file_var,
+            font=("Segoe UI", 10, "bold"),
+            fg="#F1F2F6",
+            bg="#1E2030",
+            anchor="w",
+        )
+        self.file_lbl.pack(fill="x", pady=(6, 4))
+
+        self.pbar = ttk.Progressbar(self.card, orient="horizontal", length=100, mode="determinate")
+        self.pbar.pack(fill="x", pady=(0, 6))
+
+        bottom = tk.Frame(self.card, bg="#1E2030")
+        bottom.pack(fill="x")
+
+        self.meta_lbl = tk.Label(
+            bottom,
+            textvariable=self.meta_var,
+            font=("Segoe UI", 8),
+            fg="#9AA0B8",
+            bg="#1E2030",
+        )
+        self.meta_lbl.pack(side="left")
+
+        self.action_btn = tk.Button(
+            bottom,
+            text="Cancel",
+            font=("Segoe UI", 8, "bold"),
+            bg="#3F252E",
+            fg="#FF7A8A",
+            activebackground="#4E2E38",
+            activeforeground="#FF9AA6",
+            relief="flat",
+            padx=10,
+            pady=2,
+            cursor="hand2",
+            command=self.on_cancel,
+        )
+        self.action_btn.pack(side="right")
+
+        self.win = win
+
+    def _cancel_auto_hide(self):
+        if self.hide_after_id is not None:
+            try:
+                self.root.after_cancel(self.hide_after_id)
+            except Exception:
+                pass
+            self.hide_after_id = None
+
+    def show_progress(self, bytes_transferred: int, total_bytes: int, current_file: str, speed_mbs: float, direction: str = "sending"):
+        self._cancel_auto_hide()
+        self._ensure_window()
+        self.win.deiconify()
+        self.win.lift()
+        self.win.configure(highlightbackground="#00ADB5")
+
+        if direction == "receiving":
+            self.direction_var.set("↓ Receiving from Phone")
+            self.dir_lbl.configure(fg="#00E676")
+        else:
+            self.direction_var.set("↑ Sending to Phone")
+            self.dir_lbl.configure(fg="#00ADB5")
+
+        disp = os.path.basename(current_file) if current_file else "Preparing..."
+        if len(disp) > 36:
+            disp = disp[:33] + "..."
+        self.file_var.set(disp)
+
+        pct = (bytes_transferred / total_bytes * 100) if total_bytes > 0 else 0.0
+        self.pbar["value"] = max(0.0, min(100.0, pct))
+        sent_mb = bytes_transferred / (1024 * 1024)
+        total_mb = total_bytes / (1024 * 1024)
+        eta = ""
+        if speed_mbs > 0 and total_bytes > bytes_transferred:
+            rem_s = ((total_bytes - bytes_transferred) / (1024 * 1024)) / speed_mbs
+            eta = f" • {int(rem_s)}s left" if rem_s < 60 else f" • {int(rem_s // 60)}m {int(rem_s % 60)}s left"
+        self.meta_var.set(f"{pct:.0f}% • {sent_mb:.1f}/{total_mb:.1f} MB • {speed_mbs:.1f} MB/s{eta}")
+
+        self.action_btn.configure(
+            text="Cancel",
+            bg="#3F252E",
+            fg="#FF7A8A",
+            command=self.on_cancel,
+        )
+
+    def show_complete(self, message: str, success: bool = True, is_receive: bool = False):
+        self._cancel_auto_hide()
+        self._ensure_window()
+        self.win.deiconify()
+        self.win.lift()
+
+        disp = message if len(message) <= 42 else message[:39] + "..."
+        self.file_var.set(disp)
+
+        if success:
+            self.win.configure(highlightbackground="#00E676")
+            self.direction_var.set("✓ Transfer Complete")
+            self.dir_lbl.configure(fg="#00E676")
+            self.pbar["value"] = 100
+            self.meta_var.set("Saved in Downloads\\TextCast" if is_receive else "Delivered to Phone")
+            if is_receive:
+                self.action_btn.configure(
+                    text="Open Folder",
+                    bg="#15362E",
+                    fg="#00E676",
+                    command=lambda: (self.on_open_downloads(), self.hide()),
+                )
+            else:
+                self.action_btn.configure(
+                    text="Dismiss",
+                    bg="#2E3352",
+                    fg="#F1F2F6",
+                    command=self.hide,
+                )
+        else:
+            self.win.configure(highlightbackground="#FF7A8A")
+            self.direction_var.set("✕ Transfer Stopped")
+            self.dir_lbl.configure(fg="#FF7A8A")
+            self.pbar["value"] = 0
+            self.meta_var.set("Tap Dismiss to close")
+            self.action_btn.configure(
+                text="Dismiss",
+                bg="#2E3352",
+                fg="#F1F2F6",
+                command=self.hide,
+            )
+
+        self.hide_after_id = self.root.after(5000, self.hide)
+
+    def hide(self):
+        self._cancel_auto_hide()
+        if self.win is not None and self.win.winfo_exists():
+            self.win.withdraw()
 
 
 class TextCastAppUI:
@@ -914,6 +1130,11 @@ class TextCastAppUI:
         self.clients_list_var = tk.StringVar(value="Waiting for Android devices to connect...")
         self.transfer_label_var = tk.StringVar(value="Ready for file transfers")
         self.transfer_percent_var = tk.StringVar(value="0%")
+        self.transfer_popup = TransferPopup(
+            self.root,
+            on_cancel=self.on_cancel_transfer,
+            on_open_downloads=self.on_open_downloads,
+        )
 
         self.build_ui()
         self.setup_tray()
@@ -1381,13 +1602,13 @@ class TextCastAppUI:
             self.client_count_var.set(f"{count} device{'s' if count > 1 else ''} connected")
             self.clients_list_var.set("Active: " + ", ".join(client_ips))
 
-    def update_transfer_progress_from_thread(self, bytes_transferred: int, total_bytes: int, current_file: str, speed_mbs: float):
+    def update_transfer_progress_from_thread(self, bytes_transferred: int, total_bytes: int, current_file: str, speed_mbs: float, direction: str = "sending"):
         try:
-            self.root.after(0, lambda: self._update_transfer_progress(bytes_transferred, total_bytes, current_file, speed_mbs))
+            self.root.after(0, lambda: self._update_transfer_progress(bytes_transferred, total_bytes, current_file, speed_mbs, direction))
         except Exception:
             pass
 
-    def _update_transfer_progress(self, bytes_transferred: int, total_bytes: int, current_file: str, speed_mbs: float):
+    def _update_transfer_progress(self, bytes_transferred: int, total_bytes: int, current_file: str, speed_mbs: float, direction: str = "sending"):
         pct = (bytes_transferred / total_bytes * 100) if total_bytes > 0 else 0
         self.transfer_progress_bar["value"] = pct
         self.transfer_percent_var.set(f"{pct:.1f}%")
@@ -1395,6 +1616,7 @@ class TextCastAppUI:
         if len(disp_name) > 30:
             disp_name = disp_name[:27] + "..."
         self.transfer_label_var.set(f"{disp_name} • {speed_mbs:.2f} MB/s")
+        self.transfer_popup.show_progress(bytes_transferred, total_bytes, current_file, speed_mbs, direction)
 
     def update_transfer_complete_from_thread(self, message: str, success: bool = True):
         try:
@@ -1415,10 +1637,11 @@ class TextCastAppUI:
             pass
 
     def _update_transfer_complete(self, message: str, success: bool = True):
+        is_receive = message.lower().startswith("received")
         if success:
             self.transfer_progress_bar["value"] = 100
             self.transfer_percent_var.set("100%")
-            if message.lower().startswith("received"):
+            if is_receive:
                 self.notify_from_thread("Files Received from Phone", message)
             else:
                 self.notify_from_thread("Files Sent to Phone", message)
@@ -1427,6 +1650,7 @@ class TextCastAppUI:
             self.transfer_percent_var.set("0%")
             if "cancelled" not in message.lower():
                 self.notify_from_thread("TextCast Transfer Failed", message)
+        self.transfer_popup.show_complete(message, success=success, is_receive=is_receive)
         self.transfer_label_var.set(message)
         self.log(f"[Transfer] {message}")
 

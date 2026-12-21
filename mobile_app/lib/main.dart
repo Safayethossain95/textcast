@@ -130,6 +130,9 @@ class TextCastHomePageState extends State<TextCastHomePage>
   DiscoveredServer? _connectedServer;
   bool _manualDisconnect = false;
   Timer? _reconnectTimer;
+  Timer? _heartbeatTimer;
+  int _reconnectAttempts = 0;
+  bool _isConnectingAttempt = false;
   bool _showManualEntry = false;
   bool _autoSyncPhoneClipboard = true;
 
@@ -144,6 +147,9 @@ class TextCastHomePageState extends State<TextCastHomePage>
 
   // File transfer & Desktop integrations
   TransferProgress? _activeTransfer;
+  String _activeTransferDirection = 'receive'; // 'send' or 'receive'
+  Timer? _transferPopupDismissTimer;
+  int _lastNotifUpdateMs = 0;
   StreamSubscription? _senderSub;
   StreamSubscription? _receiverSub;
   StreamSubscription? _shareSub;
@@ -161,31 +167,88 @@ class TextCastHomePageState extends State<TextCastHomePage>
     }
   }
 
+  void _updateTransferNotification(TransferProgress prog, {required bool isSending}) {
+    if (!Platform.isAndroid) return;
+    final isDone = prog.state == TransferState.completed ||
+        prog.state == TransferState.failed ||
+        prog.state == TransferState.cancelled;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!isDone && nowMs - _lastNotifUpdateMs < 250) return;
+    _lastNotifUpdateMs = nowMs;
+
+    final pct = (prog.progressPercentage * 100).round().clamp(0, 100);
+    String title;
+    String body;
+    bool ongoing = !isDone;
+    bool indeterminate = prog.state == TransferState.negotiating;
+
+    if (prog.state == TransferState.completed) {
+      title = isSending ? 'Sent to PC' : 'Received from PC';
+      body = prog.currentFileName.isNotEmpty
+          ? prog.currentFileName
+          : (isSending ? 'Transfer complete' : 'Saved to Downloads/TextCast');
+    } else if (prog.state == TransferState.failed) {
+      title = 'Transfer Failed';
+      body = prog.errorMessage ?? 'Could not complete transfer';
+    } else if (prog.state == TransferState.cancelled) {
+      title = 'Transfer Cancelled';
+      body = 'Transfer was stopped';
+    } else {
+      title = isSending
+          ? 'Sending to PC ($pct%)'
+          : 'Receiving from PC ($pct%)';
+      final speed = prog.speedMBs > 0 ? ' • ${prog.speedMBs.toStringAsFixed(1)} MB/s' : '';
+      body = '${prog.currentFileName}$speed';
+    }
+
+    _settingsChannel.invokeMethod('showTransferNotification', {
+      'title': title,
+      'body': body,
+      'progress': pct,
+      'max': 100,
+      'indeterminate': indeterminate,
+      'ongoing': ongoing,
+    }).catchError((_) {});
+  }
+
+  void _onTransferProgressUpdate(TransferProgress prog, {required bool isSending}) {
+    if (!mounted) return;
+    _transferPopupDismissTimer?.cancel();
+    setState(() {
+      _activeTransfer = prog;
+      _activeTransferDirection = isSending ? 'send' : 'receive';
+    });
+    _updateTransferNotification(prog, isSending: isSending);
+
+    final isDone = prog.state == TransferState.completed ||
+        prog.state == TransferState.failed ||
+        prog.state == TransferState.cancelled;
+    if (isDone) {
+      _transferPopupDismissTimer = Timer(const Duration(seconds: 5), () {
+        if (mounted && _activeTransfer == prog) {
+          setState(() => _activeTransfer = null);
+        }
+      });
+    }
+  }
+
   void _initFileTransferServices() {
     _fileSenderService = FileSenderService(sendToSocket: _sendSocketMessage);
     _fileReceiverService = FileReceiverService(sendToSocket: _sendSocketMessage);
 
     _senderSub = _fileSenderService.progressStream.listen((prog) {
+      _onTransferProgressUpdate(prog, isSending: true);
       if (mounted) {
-        setState(() {
-          _activeTransfer = prog;
-        });
-        if (prog.state == TransferState.completed) {
-          _showSnackBar('Transfer completed successfully!');
-        } else if (prog.state == TransferState.failed) {
+        if (prog.state == TransferState.failed) {
           _showSnackBar(prog.errorMessage ?? 'Transfer failed', isError: true);
         }
       }
     });
 
     _receiverSub = _fileReceiverService.progressStream.listen((prog) {
+      _onTransferProgressUpdate(prog, isSending: false);
       if (mounted) {
-        setState(() {
-          _activeTransfer = prog;
-        });
-        if (prog.state == TransferState.completed) {
-          _showSnackBar(prog.currentFileName.isNotEmpty ? prog.currentFileName : 'Files received in Downloads/TextCast');
-        } else if (prog.state == TransferState.failed) {
+        if (prog.state == TransferState.failed) {
           _showSnackBar(prog.errorMessage ?? 'Receive failed', isError: true);
         }
       }
@@ -527,6 +590,9 @@ class TextCastHomePageState extends State<TextCastHomePage>
     _stopWifiScan(updateState: false);
     _clipboardPollTimer?.cancel();
     _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    _transferPopupDismissTimer?.cancel();
+    _stopKeepAliveService();
     _cleanupChannel();
     _senderSub?.cancel();
     _receiverSub?.cancel();
@@ -547,6 +613,15 @@ class TextCastHomePageState extends State<TextCastHomePage>
     _isAppResumed = state == AppLifecycleState.resumed;
     if (_isAppResumed) {
       _checkAccessibilityStatus();
+      // Immediately recover connection if it dropped while in background
+      if (!_manualDisconnect &&
+          _connectedServer != null &&
+          _connectionStatus != ConnectionStatus.connected &&
+          !_isConnectingAttempt) {
+        _reconnectAttempts = 0;
+        _connect(_connectedServer!.ip, _connectedServer!.port,
+            serverName: _connectedServer!.name, isAutoReconnect: true);
+      }
       if (_autoSyncPhoneClipboard) {
         Future.delayed(const Duration(milliseconds: 200), () {
           if (mounted && _isAppResumed && _connectionStatus == ConnectionStatus.connected) {
@@ -826,7 +901,37 @@ class TextCastHomePageState extends State<TextCastHomePage>
 
   // ===================== WEBSOCKET CONNECTION =====================
 
+  Future<void> _startKeepAliveService(String serverLabel) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _settingsChannel.invokeMethod('startKeepAliveService', {'label': serverLabel});
+    } catch (_) {}
+  }
+
+  Future<void> _stopKeepAliveService() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _settingsChannel.invokeMethod('stopKeepAliveService');
+    } catch (_) {}
+  }
+
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (_connectionStatus == ConnectionStatus.connected && _channel != null) {
+        try {
+          _channel?.sink.add('__TEXTCAST_PING__');
+        } catch (e) {
+          debugPrint('Heartbeat send failed: $e');
+          _handleDisconnection('Connection lost');
+        }
+      }
+    });
+  }
+
   void _cleanupChannel() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     _channelSubscription?.cancel();
     _channelSubscription = null;
     try {
@@ -836,6 +941,7 @@ class TextCastHomePageState extends State<TextCastHomePage>
   }
 
   void _connectToServer(DiscoveredServer server) {
+    _reconnectAttempts = 0;
     _connect(server.ip, server.port, serverName: server.name);
   }
 
@@ -855,20 +961,25 @@ class TextCastHomePageState extends State<TextCastHomePage>
     _connect(cleanIp, port, serverName: 'PC Server');
   }
 
-  void _connect(String ip, int port, {String serverName = 'PC Server'}) async {
+  void _connect(String ip, int port, {String serverName = 'PC Server', bool isAutoReconnect = false}) async {
+    if (_isConnectingAttempt) return;
+    _isConnectingAttempt = true;
+
     await _saveIp(ip);
     _manualDisconnect = false;
     _reconnectTimer?.cancel();
 
-    setState(() {
-      _connectionStatus = ConnectionStatus.connecting;
-      _connectedServer = DiscoveredServer(
-        name: serverName,
-        ip: ip,
-        port: port,
-        lastSeen: DateTime.now(),
-      );
-    });
+    if (mounted) {
+      setState(() {
+        _connectionStatus = ConnectionStatus.connecting;
+        _connectedServer = DiscoveredServer(
+          name: serverName,
+          ip: ip,
+          port: port,
+          lastSeen: DateTime.now(),
+        );
+      });
+    }
 
     _cleanupChannel();
     final wsUri = Uri.parse('ws://$ip:$port');
@@ -877,13 +988,23 @@ class TextCastHomePageState extends State<TextCastHomePage>
       final channel = WebSocketChannel.connect(wsUri);
       _channel = channel;
 
+      // Wait until the WebSocket handshake actually completes before marking connected
+      await channel.ready.timeout(const Duration(seconds: 6));
+
+      if (_manualDisconnect || _channel != channel) {
+        try {
+          channel.sink.close(ws_status.goingAway);
+        } catch (_) {}
+        _isConnectingAttempt = false;
+        return;
+      }
+
       _channelSubscription = channel.stream.listen(
         (dynamic data) {
-          if (_connectionStatus != ConnectionStatus.connected) {
+          if (_connectionStatus != ConnectionStatus.connected && mounted) {
             setState(() {
               _connectionStatus = ConnectionStatus.connected;
             });
-            _showSnackBar('Connected to $serverName ($ip)');
           }
 
           if (data is List<int>) {
@@ -891,6 +1012,9 @@ class TextCastHomePageState extends State<TextCastHomePage>
             _fileReceiverService.handleBinaryChunk(bytes);
           } else if (data is String) {
             final trimmed = data.trim();
+            if (trimmed == '__TEXTCAST_PONG__' || trimmed == '__TEXTCAST_PING__') {
+              return;
+            }
             if (trimmed.startsWith('{') && (trimmed.contains('"cmd"') || trimmed.contains('"FILE_') || trimmed.contains('"TRANSFER_'))) {
               try {
                 final map = jsonDecode(trimmed) as Map<String, dynamic>;
@@ -916,25 +1040,39 @@ class TextCastHomePageState extends State<TextCastHomePage>
         cancelOnError: true,
       );
 
-      setState(() {
-        _connectionStatus = ConnectionStatus.connected;
-      });
-      _showSnackBar('Connected to $serverName ($ip)');
+      _isConnectingAttempt = false;
+      _reconnectAttempts = 0;
+
+      if (mounted) {
+        setState(() {
+          _connectionStatus = ConnectionStatus.connected;
+        });
+        if (!isAutoReconnect) {
+          _showSnackBar('Connected to $serverName ($ip)');
+        }
+      }
+
+      _startHeartbeat();
+      _startKeepAliveService('$serverName ($ip)');
 
       // Immediately check and auto-sync phone clipboard on connection
       Future.delayed(const Duration(milliseconds: 300), () {
-        if (mounted && _connectionStatus == ConnectionStatus.connected) {
+        if (mounted && _isAppResumed && _connectionStatus == ConnectionStatus.connected) {
           _checkPhoneClipboard();
         }
       });
     } catch (e) {
-      _handleDisconnection('Failed to connect: $e');
+      _isConnectingAttempt = false;
+      _handleDisconnection('Failed to connect: $e', silent: isAutoReconnect);
     }
   }
 
   void _disconnect() {
     _manualDisconnect = true;
+    _isConnectingAttempt = false;
+    _reconnectAttempts = 0;
     _reconnectTimer?.cancel();
+    _stopKeepAliveService();
     _cleanupChannel();
     setState(() {
       _connectionStatus = ConnectionStatus.disconnected;
@@ -944,7 +1082,8 @@ class TextCastHomePageState extends State<TextCastHomePage>
     _startWifiScan();
   }
 
-  void _handleDisconnection(String reason) {
+  void _handleDisconnection(String reason, {bool silent = false}) {
+    _isConnectingAttempt = false;
     if (_connectionStatus == ConnectionStatus.disconnected && _manualDisconnect) {
       return;
     }
@@ -955,15 +1094,28 @@ class TextCastHomePageState extends State<TextCastHomePage>
       setState(() {
         _connectionStatus = ConnectionStatus.disconnected;
       });
-      _showSnackBar(reason, isError: true);
+      // Only show error toast on first drop, not during repeated quiet retries
+      if (!silent && _reconnectAttempts == 0) {
+        _showSnackBar('Connection lost — reconnecting...', isError: true);
+      }
     }
 
-    // Auto-reconnect if not manually disconnected
+    // Persistent auto-reconnect until user manually taps Disconnect
     if (!_manualDisconnect && _connectedServer != null) {
       _reconnectTimer?.cancel();
-      _reconnectTimer = Timer(const Duration(seconds: 4), () {
-        if (!_manualDisconnect && mounted && _connectionStatus == ConnectionStatus.disconnected && _connectedServer != null) {
-          _connectToServer(_connectedServer!);
+      _reconnectAttempts++;
+      final delaySec = _reconnectAttempts <= 1 ? 2 : (_reconnectAttempts <= 3 ? 3 : 5);
+      _reconnectTimer = Timer(Duration(seconds: delaySec), () {
+        if (!_manualDisconnect &&
+            mounted &&
+            _connectionStatus != ConnectionStatus.connected &&
+            _connectedServer != null) {
+          _connect(
+            _connectedServer!.ip,
+            _connectedServer!.port,
+            serverName: _connectedServer!.name,
+            isAutoReconnect: true,
+          );
         }
       });
     }
@@ -1055,6 +1207,169 @@ class TextCastHomePageState extends State<TextCastHomePage>
   }
 
   // ===================== UI BUILD =====================
+
+  Widget _buildFloatingTransferPopup(ThemeData theme, ColorScheme colorScheme) {
+    final transfer = _activeTransfer;
+    if (transfer == null || transfer.state == TransferState.idle) {
+      return const SizedBox.shrink();
+    }
+
+    final isSending = _activeTransferDirection == 'send';
+    final isComplete = transfer.state == TransferState.completed;
+    final isFailed = transfer.state == TransferState.failed;
+    final isCancelled = transfer.state == TransferState.cancelled;
+    final isDone = isComplete || isFailed || isCancelled;
+    final pct = (transfer.progressPercentage * 100).clamp(0.0, 100.0);
+
+    final Color accentColor = isComplete
+        ? Colors.greenAccent
+        : (isFailed || isCancelled
+            ? Colors.redAccent
+            : (isSending ? colorScheme.primary : Colors.greenAccent));
+
+    String etaString = '';
+    if (!isDone && transfer.speedMBs > 0 && transfer.totalBytes > transfer.bytesTransferred) {
+      final remainingBytes = transfer.totalBytes - transfer.bytesTransferred;
+      final remainingSec = (remainingBytes / (1024 * 1024)) / transfer.speedMBs;
+      if (remainingSec < 60) {
+        etaString = ' • ${remainingSec.toInt()}s left';
+      } else {
+        etaString = ' • ${(remainingSec / 60).toInt()}m ${(remainingSec % 60).toInt()}s left';
+      }
+    }
+
+    final String headerLabel = isComplete
+        ? (isSending ? 'Sent to PC' : 'Received from PC')
+        : (isFailed
+            ? 'Transfer Failed'
+            : (isCancelled
+                ? 'Transfer Cancelled'
+                : (isSending
+                    ? 'Sending to PC (${transfer.currentFileIndex}/${transfer.totalFiles})'
+                    : 'Receiving from PC (${transfer.currentFileIndex}/${transfer.totalFiles})')));
+
+    return Material(
+      elevation: 14,
+      color: const Color(0xFF1E2030),
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: accentColor.withValues(alpha: 0.65), width: 1.4),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(7),
+                  decoration: BoxDecoration(
+                    color: accentColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(
+                    isComplete
+                        ? Icons.check_circle_rounded
+                        : (isFailed || isCancelled
+                            ? Icons.error_outline_rounded
+                            : (isSending ? Icons.upload_rounded : Icons.download_rounded)),
+                    color: accentColor,
+                    size: 18,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    headerLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: accentColor,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+                if (isDone)
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () {
+                      _transferPopupDismissTimer?.cancel();
+                      setState(() => _activeTransfer = null);
+                    },
+                  )
+                else
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.redAccent,
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    ),
+                    onPressed: () {
+                      _fileSenderService.cancel();
+                      _fileReceiverService.cancel();
+                    },
+                    child: const Text('Cancel', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              isFailed
+                  ? (transfer.errorMessage ?? 'Transfer failed')
+                  : (transfer.currentFileName.isNotEmpty
+                      ? transfer.currentFileName.split('/').last
+                      : 'Preparing transfer...'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: LinearProgressIndicator(
+                value: transfer.state == TransferState.negotiating ? null : (isComplete ? 1.0 : transfer.progressPercentage),
+                minHeight: 7,
+                backgroundColor: Colors.white.withValues(alpha: 0.12),
+                valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+              ),
+            ),
+            const SizedBox(height: 7),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: Text(
+                    '${_formatBytes(transfer.bytesTransferred)} / ${_formatBytes(transfer.totalBytes)}'
+                    '${transfer.speedMBs > 0 ? " • ${transfer.speedMBs.toStringAsFixed(1)} MB/s" : ""}'
+                    '$etaString',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 11),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  isComplete ? '100%' : '${pct.toStringAsFixed(0)}%',
+                  style: TextStyle(color: accentColor, fontWeight: FontWeight.bold, fontSize: 11),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _buildTransferProgressCard(ThemeData theme, ColorScheme colorScheme) {
     final transfer = _activeTransfer;
@@ -1333,9 +1648,6 @@ class TextCastHomePageState extends State<TextCastHomePage>
             else
               _buildDiscoverySection(theme, colorScheme, isConnecting),
 
-            // Live Transfer Progress
-            _buildTransferProgressCard(theme, colorScheme),
-
             // History Header
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
@@ -1407,6 +1719,16 @@ class TextCastHomePageState extends State<TextCastHomePage>
       child: Stack(
         children: [
           scaffold,
+          if (_activeTransfer != null && _activeTransfer!.state != TransferState.idle)
+            Positioned(
+              left: 14,
+              right: 14,
+              bottom: 18,
+              child: SafeArea(
+                top: false,
+                child: _buildFloatingTransferPopup(theme, colorScheme),
+              ),
+            ),
           if (_isDragging) _buildDropOverlay(theme, colorScheme),
         ],
       ),

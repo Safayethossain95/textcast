@@ -1,8 +1,15 @@
 package com.textcast.mobile_app
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -41,6 +48,15 @@ class MainActivity : FlutterActivity() {
         val legacyFile: File?
     )
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -60,6 +76,45 @@ class MainActivity : FlutterActivity() {
                     } catch (e: Exception) {
                         result.error("ERROR", e.message, null)
                     }
+                }
+                "startKeepAliveService" -> {
+                    val label = call.argument<String>("label") ?: "PC"
+                    try {
+                        val intent = Intent(this, TextCastKeepAliveService::class.java).apply {
+                            putExtra(TextCastKeepAliveService.EXTRA_SERVER_LABEL, label)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(intent)
+                        } else {
+                            startService(intent)
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SERVICE_ERROR", e.message, null)
+                    }
+                }
+                "stopKeepAliveService" -> {
+                    try {
+                        stopService(Intent(this, TextCastKeepAliveService::class.java))
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SERVICE_ERROR", e.message, null)
+                    }
+                }
+                "showTransferNotification" -> {
+                    val title = call.argument<String>("title") ?: "TextCast Transfer"
+                    val body = call.argument<String>("body") ?: ""
+                    val progress = call.argument<Int>("progress") ?: 0
+                    val max = call.argument<Int>("max") ?: 100
+                    val indeterminate = call.argument<Boolean>("indeterminate") ?: false
+                    val ongoing = call.argument<Boolean>("ongoing") ?: false
+                    showTransferNotification(title, body, progress, max, indeterminate, ongoing)
+                    result.success(true)
+                }
+                "cancelTransferNotification" -> {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(4103)
+                    result.success(true)
                 }
                 else -> {
                     result.notImplemented()
@@ -348,6 +403,62 @@ class MainActivity : FlutterActivity() {
             val stream = FileOutputStream(targetFile)
             return StreamSinkHolder(stream, null, targetFile)
         }
+    }
+
+    private fun showTransferNotification(
+        title: String,
+        body: String,
+        progress: Int,
+        max: Int,
+        indeterminate: Boolean,
+        ongoing: Boolean
+    ) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channelId = "textcast_transfer_alerts_v2"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    channelId,
+                    "TextCast File Transfers",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Shows live heads-up progress for sending and receiving files"
+                    setShowBadge(true)
+                }
+                nm.createNotificationChannel(ch)
+            }
+
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pendingIntent = PendingIntent.getActivity(this, 1, openIntent, pendingFlags)
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, channelId)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+
+            builder
+                .setContentTitle(title)
+                .setContentText(body)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentIntent(pendingIntent)
+                .setOnlyAlertOnce(true)
+                .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
+
+            if (ongoing && max > 0) {
+                builder.setProgress(max, progress.coerceIn(0, max), indeterminate)
+            } else {
+                builder.setProgress(0, 0, false)
+            }
+
+            nm.notify(4103, builder.build())
+        } catch (_: Exception) {}
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
