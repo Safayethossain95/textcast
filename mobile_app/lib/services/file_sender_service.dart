@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'transfer_models.dart';
+import 'android_storage_share_service.dart';
 
 class DigestSink implements Sink<Digest> {
   Digest? value;
@@ -30,16 +31,21 @@ class PreparedTransferItem {
   final String relativePath;
   final int size;
   final Stream<List<int>> Function() openRead;
+  final String? sourcePath;
+  final String? sourceUri;
 
   PreparedTransferItem({
     required this.relativePath,
     required this.size,
     required this.openRead,
+    this.sourcePath,
+    this.sourceUri,
   });
 }
 
 class FileSenderService {
   final void Function(dynamic message) sendToSocket;
+  final String? Function()? getPeerIp;
   final StreamController<TransferProgress> _progressController =
       StreamController<TransferProgress>.broadcast();
 
@@ -48,8 +54,10 @@ class FileSenderService {
   bool _isCancelled = false;
   String? _activeTransferId;
   Completer<bool>? _acceptCompleter;
+  int? _acceptedTcpPort;
+  StreamSubscription<Map<dynamic, dynamic>>? _tcpSub;
 
-  FileSenderService({required this.sendToSocket});
+  FileSenderService({required this.sendToSocket, this.getPeerIp});
 
   /// 32-bit hash of a string ID for binary chunk header
   static int hashTransferId(String id) {
@@ -104,9 +112,20 @@ class FileSenderService {
     if (transferId != _activeTransferId) return;
 
     if (cmd == 'FILE_ACCEPT') {
-      _acceptCompleter?.complete(true);
+      final transport = msg['transport']?.toString();
+      final tcpPort = (msg['tcpPort'] as num?)?.toInt();
+      if (transport == 'tcp' && tcpPort != null) {
+        _acceptedTcpPort = tcpPort;
+      } else {
+        _acceptedTcpPort = null;
+      }
+      if (!(_acceptCompleter?.isCompleted ?? true)) {
+        _acceptCompleter?.complete(true);
+      }
     } else if (cmd == 'FILE_REJECT') {
-      _acceptCompleter?.complete(false);
+      if (!(_acceptCompleter?.isCompleted ?? true)) {
+        _acceptCompleter?.complete(false);
+      }
     } else if (cmd == 'TRANSFER_CANCEL') {
       cancel();
     }
@@ -115,6 +134,9 @@ class FileSenderService {
   /// Cancel any currently active transfer
   void cancel() {
     _isCancelled = true;
+    if (Platform.isAndroid) {
+      AndroidStorageShareService.cancelTcpTransfer();
+    }
     if (_activeTransferId != null) {
       sendToSocket(jsonEncode({
         'cmd': 'TRANSFER_CANCEL',
@@ -164,6 +186,7 @@ class FileSenderService {
       relativePath: p.relativePath,
       size: p.size,
       openRead: p.file.openRead,
+      sourcePath: p.file.path,
     )).toList();
 
     return startTransferWithItems(items);
@@ -208,9 +231,21 @@ class FileSenderService {
       items: manifestItems,
     );
 
-    // 2. Send FILE_OFFER to peer
+    // 2. Send FILE_OFFER to peer (advertise native raw TCP channel on Android)
+    final peerIp = getPeerIp?.call();
+    final canUseTcp = Platform.isAndroid &&
+        peerIp != null &&
+        peerIp.isNotEmpty &&
+        items.every((it) => (it.sourcePath != null && it.sourcePath!.isNotEmpty) || (it.sourceUri != null && it.sourceUri!.isNotEmpty));
+
+    _acceptedTcpPort = null;
     _acceptCompleter = Completer<bool>();
-    sendToSocket(manifest.encode());
+    final offerMap = jsonDecode(manifest.encode()) as Map<String, dynamic>;
+    if (canUseTcp) {
+      offerMap['transport'] = 'tcp';
+      offerMap['tcpPort'] = 8768;
+    }
+    sendToSocket(jsonEncode(offerMap));
 
     // Wait for peer acceptance (with a 30s timeout)
     bool accepted = false;
@@ -232,6 +267,55 @@ class FileSenderService {
         errorMessage: _isCancelled ? 'Transfer cancelled' : 'Receiver rejected or did not respond',
       );
       return false;
+    }
+
+    // Fast path: stream natively in Kotlin over raw TCP socket (Blip-style)
+    if (canUseTcp && _acceptedTcpPort != null) {
+      await _tcpSub?.cancel();
+      final tcpDone = Completer<bool>();
+      _tcpSub = AndroidStorageShareService.onTcpProgress.listen((map) {
+        if (map['direction'] != 'send') return;
+        final stateStr = map['state']?.toString() ?? 'transferring';
+        final state = _parseState(stateStr);
+        _emitProgress(
+          state: state,
+          currentFileIndex: (map['currentFileIndex'] as num?)?.toInt() ?? 0,
+          totalFiles: (map['totalFiles'] as num?)?.toInt() ?? items.length,
+          currentFileName: map['currentFileName']?.toString() ?? '',
+          bytesTransferred: (map['bytesTransferred'] as num?)?.toInt() ?? 0,
+          totalBytes: (map['totalBytes'] as num?)?.toInt() ?? totalBytes,
+          speedMBs: (map['speedMBs'] as num?)?.toDouble() ?? 0.0,
+          errorMessage: map['errorMessage']?.toString(),
+        );
+        if (!tcpDone.isCompleted &&
+            (state == TransferState.completed || state == TransferState.failed || state == TransferState.cancelled)) {
+          tcpDone.complete(state == TransferState.completed);
+        }
+      });
+
+      final tcpItems = <Map<String, dynamic>>[];
+      for (int i = 0; i < items.length; i++) {
+        tcpItems.add({
+          'index': i,
+          'relativePath': items[i].relativePath,
+          'size': items[i].size,
+          'path': items[i].sourcePath,
+          'uri': items[i].sourceUri,
+        });
+      }
+
+      await AndroidStorageShareService.startTcpSend(
+        host: peerIp,
+        port: _acceptedTcpPort!,
+        transferId: transferId,
+        items: tcpItems,
+        totalBytes: totalBytes,
+      );
+
+      final ok = await tcpDone.future;
+      await _tcpSub?.cancel();
+      _tcpSub = null;
+      return ok;
     }
 
     // 3. Stream files chunk by chunk
@@ -352,7 +436,25 @@ class FileSenderService {
     }
   }
 
+  TransferState _parseState(String s) {
+    switch (s) {
+      case 'negotiating':
+        return TransferState.negotiating;
+      case 'transferring':
+        return TransferState.transferring;
+      case 'completed':
+        return TransferState.completed;
+      case 'cancelled':
+        return TransferState.cancelled;
+      case 'failed':
+        return TransferState.failed;
+      default:
+        return TransferState.transferring;
+    }
+  }
+
   void dispose() {
+    _tcpSub?.cancel();
     _progressController.close();
   }
 }

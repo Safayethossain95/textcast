@@ -71,6 +71,110 @@ if sys.stderr is None:
 WS_PORT = 8765
 DISCOVERY_PORT = 8766
 IPC_PORT = 8767
+TCP_TRANSFER_PORT = 8768
+TRANSFER_BUF_SIZE = 2 * 1024 * 1024   # 2 MB streaming buffer
+TCP_SOCK_BUF_SIZE = 4 * 1024 * 1024   # 4 MB OS socket buffer
+TCP_END_MARKER = 0xFFFFFFFF
+REG_PREFS_KEY = r"Software\TextCast"
+
+THEMES = {
+    "dark": {
+        "bg": "#161722",
+        "chrome_bg": "#1B1D2E",
+        "chrome_border": "#262940",
+        "card_bg": "#212338",
+        "card_border": "#2F324E",
+        "accent": "#00ADB5",
+        "accent_hover": "#008B91",
+        "text_primary": "#F1F2F6",
+        "text_secondary": "#9AA0B8",
+        "green": "#00E676",
+        "green_bg": "#15362E",
+        "green_border": "#1F4F42",
+        "btn_bg": "#2E3352",
+        "btn_fg": "#E8EAF6",
+        "danger_bg": "#3F252E",
+        "danger_fg": "#FF7A8A",
+        "danger_hover_bg": "#4E2E38",
+        "danger_hover_fg": "#FF9AA6",
+        "drop_bg": "#18242C",
+        "log_bg": "#14151F",
+        "log_fg": "#AAB0CC",
+        "log_border": "#2A2D45",
+        "popup_bg": "#1E2030",
+    },
+    "light": {
+        "bg": "#F3F5F9",
+        "chrome_bg": "#FFFFFF",
+        "chrome_border": "#DCE3EC",
+        "card_bg": "#FEFEFF",
+        "card_border": "#D8E0EA",
+        "accent": "#008B94",
+        "accent_hover": "#007078",
+        "text_primary": "#111827",
+        "text_secondary": "#526071",
+        "green": "#059669",
+        "green_bg": "#ECFDF5",
+        "green_border": "#A7F3D0",
+        "btn_bg": "#EEF2F7",
+        "btn_fg": "#1E293B",
+        "danger_bg": "#FEE2E2",
+        "danger_fg": "#DC2626",
+        "danger_hover_bg": "#FECACA",
+        "danger_hover_fg": "#B91C1C",
+        "drop_bg": "#F0FDFA",
+        "log_bg": "#F8FAFC",
+        "log_fg": "#334155",
+        "log_border": "#E2E8F0",
+        "popup_bg": "#FDFEFF",
+    },
+}
+
+
+def load_theme_preference() -> str:
+    """Load saved UI theme ('dark' or 'light') from Windows Registry. Defaults to 'dark'."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PREFS_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "Theme")
+            if isinstance(val, str) and val.lower() in THEMES:
+                return val.lower()
+    except Exception:
+        pass
+    return "dark"
+
+
+def save_theme_preference(theme: str) -> None:
+    """Persist UI theme preference ('dark' or 'light') to Windows Registry."""
+    if theme not in THEMES:
+        return
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_PREFS_KEY) as key:
+            winreg.SetValueEx(key, "Theme", 0, winreg.REG_SZ, theme)
+    except Exception:
+        pass
+
+
+def load_known_devices() -> list:
+    """Load previously connected Android device IPs from Windows Registry."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PREFS_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "KnownDevices")
+            data = json.loads(val)
+            if isinstance(data, list):
+                return [str(ip) for ip in data if ip]
+    except Exception:
+        pass
+    return []
+
+
+def save_known_devices(ips: list) -> None:
+    """Persist remembered Android device IPs to Windows Registry."""
+    try:
+        unique = list(dict.fromkeys(str(ip) for ip in ips if ip))
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_PREFS_KEY) as key:
+            winreg.SetValueEx(key, "KnownDevices", 0, winreg.REG_SZ, json.dumps(unique))
+    except Exception:
+        pass
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_REG_NAME = "TextCast"
 REG_SHELL_FILE_KEY = r"Software\Classes\*\shell\TextCast"
@@ -405,6 +509,7 @@ class TextCastServer:
         self.local_ip = get_local_ip()
         self.connected_clients = set()
         self.connected_ips = []
+        self.known_ips = load_known_devices()
         self.stop_event = threading.Event()
         self.loop = None
         self.last_text = ""
@@ -416,8 +521,17 @@ class TextCastServer:
         self.recv_sha = None
         self.recv_bytes_total = 0
         self.recv_start_time = 0
+        self.recv_last_ui_t = 0
         self.transfer_accept_event = None
         self.transfer_accepted = False
+        self.transfer_used_tcp = False
+
+        # High-speed raw TCP transfer channel state
+        self.pending_tcp_sends = {}   # transferId -> (prepared_list, total_bytes)
+        self.pending_tcp_recvs = {}   # transferId -> manifest dict
+        self.tcp_lock = threading.Lock()
+        self.active_tcp_conn = None
+        self.tcp_server_sock = None
 
         self.is_transfer_cancelling = False
         self.active_transfer_id = None
@@ -499,8 +613,22 @@ class TextCastServer:
 
     async def register_client(self, websocket):
         client_ip = websocket.remote_address[0]
+        # Enable OS-level TCP keepalive so idle/sleeping phones aren't dropped by NAT/Wi-Fi
+        try:
+            sock = websocket.transport.get_extra_info("socket") if websocket.transport else None
+            if sock is not None:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+                    # onoff=1, keepalivetime=60s, keepaliveinterval=15s
+                    sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 60000, 15000))
+        except Exception:
+            pass
+
         self.connected_clients.add(websocket)
         self.connected_ips.append(client_ip)
+        if client_ip not in self.known_ips:
+            self.known_ips.append(client_ip)
+            save_known_devices(self.known_ips)
         self.ui_callbacks["update_clients"](list(self.connected_ips))
         self.ui_callbacks["log"](f"[+] Android device connected: {client_ip} (Total: {len(self.connected_clients)})")
 
@@ -545,13 +673,16 @@ class TextCastServer:
                         if self.recv_sha:
                             self.recv_sha.update(payload)
                         self.recv_bytes_total += len(payload)
-                        elapsed = time.time() - self.recv_start_time
-                        speed = (self.recv_bytes_total / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
-                        items = self.recv_manifest.get("items", [])
-                        item_name = items[self.recv_file_index]["relativePath"] if self.recv_file_index < len(items) else ""
-                        self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
-                            self.recv_bytes_total, self.recv_manifest["totalBytes"], item_name, speed, "receiving"
-                        )
+                        now = time.time()
+                        if now - self.recv_last_ui_t >= 0.25:
+                            elapsed = now - self.recv_start_time
+                            speed = (self.recv_bytes_total / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+                            items = self.recv_manifest.get("items", [])
+                            item_name = items[self.recv_file_index]["relativePath"] if self.recv_file_index < len(items) else ""
+                            self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
+                                self.recv_bytes_total, self.recv_manifest["totalBytes"], item_name, speed, "receiving"
+                            )
+                            self.recv_last_ui_t = now
 
                 if len(self.connected_clients) > 1:
                     for ws in list(self.connected_clients):
@@ -579,12 +710,26 @@ class TextCastServer:
                 if trimmed.startswith("{") and '"FILE_OFFER"' in trimmed:
                     try:
                         manifest = json.loads(trimmed)
+                        tid = manifest.get("transferId", "")
                         self.recv_manifest = manifest
                         self.recv_bytes_total = 0
                         self.recv_file_index = -1
                         self.recv_start_time = time.time()
-                        self.ui_callbacks["log"](f"[📥 INCOMING FILE TRANSFER] {manifest.get('totalFiles', 0)} item(s) offered by phone")
-                        accept_msg = json.dumps({"cmd": "FILE_ACCEPT", "transferId": manifest.get("transferId", "")})
+                        self.recv_last_ui_t = self.recv_start_time
+                        wants_tcp = manifest.get("transport") == "tcp" or "tcpPort" in manifest
+                        if wants_tcp and tid:
+                            with self.tcp_lock:
+                                self.pending_tcp_recvs[tid] = manifest
+                            self.ui_callbacks["log"](f"[📥 INCOMING TCP TRANSFER] {manifest.get('totalFiles', 0)} item(s) offered by phone")
+                            accept_msg = json.dumps({
+                                "cmd": "FILE_ACCEPT",
+                                "transferId": tid,
+                                "transport": "tcp",
+                                "tcpPort": TCP_TRANSFER_PORT,
+                            })
+                        else:
+                            self.ui_callbacks["log"](f"[📥 INCOMING FILE TRANSFER] {manifest.get('totalFiles', 0)} item(s) offered by phone")
+                            accept_msg = json.dumps({"cmd": "FILE_ACCEPT", "transferId": tid})
                         await sender_ws.send(accept_msg)
                         self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
                             0, manifest.get("totalBytes", 1), f"Incoming {manifest.get('totalFiles')} item(s)...", 0.0, "receiving"
@@ -675,6 +820,16 @@ class TextCastServer:
     def cancel_current_transfer(self):
         """Cancel ongoing transfer, whether currently sending or receiving."""
         self.is_transfer_cancelling = True
+        if self.active_tcp_conn is not None:
+            try:
+                self.active_tcp_conn.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                self.active_tcp_conn.close()
+            except Exception:
+                pass
+            self.active_tcp_conn = None
         if self.recv_manifest:
             tid = self.recv_manifest.get("transferId", "")
             cancel_msg = json.dumps({"cmd": "TRANSFER_CANCEL", "transferId": tid, "reason": "Cancelled by user"})
@@ -755,14 +910,20 @@ class TextCastServer:
                 "transferId": transfer_id,
                 "totalFiles": len(prepared),
                 "totalBytes": total_bytes,
+                "transport": "tcp",
+                "tcpPort": TCP_TRANSFER_PORT,
                 "items": [
                     {"index": i, "relativePath": item[1], "size": item[2], "sha256": ""}
                     for i, item in enumerate(prepared)
                 ]
             }
 
+            with self.tcp_lock:
+                self.pending_tcp_sends[transfer_id] = (prepared, total_bytes)
+
             self.transfer_accept_event = asyncio.Event()
             self.transfer_accepted = False
+            self.transfer_used_tcp = False
 
             offer_payload = json.dumps(manifest)
             offer_sent_count = 0
@@ -775,6 +936,8 @@ class TextCastServer:
                     self.connected_clients.discard(ws)
 
             if offer_sent_count == 0:
+                with self.tcp_lock:
+                    self.pending_tcp_sends.pop(transfer_id, None)
                 self.ui_callbacks["log"]("[!] Cannot send files: Failed to reach connected device.")
                 self.ui_callbacks.get("on_transfer_complete", lambda *a: None)("Device unreachable", False)
                 self.active_transfer_id = None
@@ -785,10 +948,19 @@ class TextCastServer:
             try:
                 await asyncio.wait_for(self.transfer_accept_event.wait(), timeout=30.0)
             except asyncio.TimeoutError:
+                with self.tcp_lock:
+                    self.pending_tcp_sends.pop(transfer_id, None)
                 self.ui_callbacks["log"]("Transfer timed out: Receiver did not respond.")
                 self.ui_callbacks.get("on_transfer_complete", lambda *a: None)("Receiver did not respond", False)
                 self.active_transfer_id = None
                 return
+
+            if self.transfer_used_tcp:
+                # Handled at full speed by the dedicated raw TCP worker thread
+                return
+
+            with self.tcp_lock:
+                self.pending_tcp_sends.pop(transfer_id, None)
 
             if not self.transfer_accepted:
                 self.ui_callbacks["log"]("Transfer rejected by receiver.")
@@ -796,7 +968,7 @@ class TextCastServer:
                 self.active_transfer_id = None
                 return
 
-            self.ui_callbacks["log"](f"[*] Starting streaming: {len(prepared)} file(s) ({total_bytes / (1024*1024):.2f} MB)")
+            self.ui_callbacks["log"](f"[*] Starting WebSocket fallback streaming: {len(prepared)} file(s) ({total_bytes / (1024*1024):.2f} MB)")
             overall_bytes = 0
             start_t = time.time()
             last_ui_t = start_t
@@ -804,16 +976,14 @@ class TextCastServer:
             for file_idx, (abs_path, rel_path, file_size) in enumerate(prepared):
                 if self.is_transfer_cancelling:
                     break
-                sha = hashlib.sha256()
                 chunk_idx = 0
-                with open(abs_path, "rb") as f:
+                with open(abs_path, "rb", buffering=TRANSFER_BUF_SIZE) as f:
                     while True:
                         if self.is_transfer_cancelling:
                             break
-                        chunk = f.read(131072)
+                        chunk = f.read(1048576)
                         if not chunk:
                             break
-                        sha.update(chunk)
                         frame = pack_chunk(tid_hash, file_idx, chunk_idx, chunk)
                         chunk_idx += 1
                         overall_bytes += len(chunk)
@@ -835,7 +1005,6 @@ class TextCastServer:
                             speed = (overall_bytes / (1024 * 1024)) / (now - start_t) if (now - start_t) > 0 else 0.0
                             self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(overall_bytes, total_bytes, rel_path, speed, "sending")
                             last_ui_t = now
-                        await asyncio.sleep(0)
 
                 if self.is_transfer_cancelling:
                     break
@@ -845,7 +1014,7 @@ class TextCastServer:
                     "cmd": "FILE_FINISH",
                     "transferId": transfer_id,
                     "fileIndex": file_idx,
-                    "sha256": sha.hexdigest()
+                    "sha256": ""
                 })
                 for ws in list(self.connected_clients):
                     try:
@@ -927,18 +1096,267 @@ class TextCastServer:
                 pass
             await asyncio.sleep(0.3)
 
+    def _recv_exact(self, conn: socket.socket, n: int) -> bytes:
+        buf = bytearray(n)
+        view = memoryview(buf)
+        got = 0
+        while got < n:
+            if self.is_transfer_cancelling:
+                raise ConnectionAbortedError("Cancelled")
+            chunk = conn.recv(n - got)
+            if not chunk:
+                raise EOFError("Socket closed prematurely")
+            view[got:got + len(chunk)] = chunk
+            got += len(chunk)
+        return bytes(buf)
+
+    def _recv_line(self, conn: socket.socket, max_len: int = 1024) -> str:
+        data = bytearray()
+        while len(data) < max_len:
+            b = conn.recv(1)
+            if not b:
+                break
+            if b == b"\n":
+                break
+            data.extend(b)
+        return data.decode("utf-8", errors="replace").strip()
+
+    def _handle_tcp_send_to_phone(self, conn: socket.socket, transfer_id: str):
+        with self.tcp_lock:
+            entry = self.pending_tcp_sends.pop(transfer_id, None)
+        if not entry:
+            self.ui_callbacks["log"](f"[!] Unknown TCP send transferId: {transfer_id}")
+            return
+
+        prepared, total_bytes = entry
+        self.transfer_used_tcp = True
+        self.transfer_accepted = True
+        self.is_transfer_cancelling = False
+        self.active_tcp_conn = conn
+        if self.loop and self.transfer_accept_event:
+            self.loop.call_soon_threadsafe(self.transfer_accept_event.set)
+
+        self.ui_callbacks["log"](f"[⚡ RAW TCP SEND] {len(prepared)} file(s) ({total_bytes / (1024*1024):.2f} MB) -> Phone")
+        overall_bytes = 0
+        start_t = time.time()
+        last_ui_t = start_t
+        buf = bytearray(TRANSFER_BUF_SIZE)
+        view = memoryview(buf)
+
+        try:
+            for file_idx, (abs_path, rel_path, file_size) in enumerate(prepared):
+                if self.is_transfer_cancelling:
+                    break
+                actual_size = os.path.getsize(abs_path)
+                conn.sendall(struct.pack("!IQ", file_idx, actual_size))
+                with open(abs_path, "rb", buffering=TRANSFER_BUF_SIZE) as f:
+                    remaining = actual_size
+                    while remaining > 0:
+                        if self.is_transfer_cancelling:
+                            break
+                        n = f.readinto(buf)
+                        if not n:
+                            break
+                        to_send = min(n, remaining)
+                        conn.sendall(view[:to_send])
+                        remaining -= to_send
+                        overall_bytes += to_send
+
+                        now = time.time()
+                        if now - last_ui_t >= 0.25:
+                            elapsed = now - start_t
+                            speed = (overall_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+                            self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
+                                overall_bytes, total_bytes, rel_path, speed, "sending"
+                            )
+                            last_ui_t = now
+
+            if self.is_transfer_cancelling:
+                self.ui_callbacks["log"]("[✖] TCP transfer cancelled.")
+                self.ui_callbacks.get("on_transfer_complete", lambda *a: None)("Transfer cancelled", False)
+                return
+
+            conn.sendall(struct.pack("!I", TCP_END_MARKER))
+            conn.settimeout(10.0)
+            try:
+                self._recv_line(conn)
+            except Exception:
+                pass
+
+            elapsed = time.time() - start_t
+            avg_speed = (overall_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+            self.ui_callbacks["log"](f"[✔ SENT TO PHONE (TCP)] {len(prepared)} file(s) at {avg_speed:.2f} MB/s -> Downloads/TextCast")
+            self.ui_callbacks.get("on_transfer_complete", lambda *a: None)(f"Sent {len(prepared)} file(s) at {avg_speed:.2f} MB/s", True)
+        except Exception as e:
+            if not self.is_transfer_cancelling:
+                self.ui_callbacks["log"](f"[!] TCP send failed: {e}")
+                self.ui_callbacks.get("on_transfer_complete", lambda *a: None)(f"Transfer failed: {e}", False)
+        finally:
+            self.active_tcp_conn = None
+            self.active_transfer_id = None
+            self.is_transfer_cancelling = False
+
+    def _handle_tcp_recv_from_phone(self, conn: socket.socket, transfer_id: str):
+        with self.tcp_lock:
+            manifest = self.pending_tcp_recvs.pop(transfer_id, None)
+        if not manifest:
+            self.ui_callbacks["log"](f"[!] Unknown TCP recv transferId: {transfer_id}")
+            return
+
+        items = manifest.get("items", [])
+        total_bytes = max(manifest.get("totalBytes", 0), 0)
+        download_dir = os.path.join(os.path.expanduser("~"), "Downloads", "TextCast")
+        os.makedirs(download_dir, exist_ok=True)
+
+        self.is_transfer_cancelling = False
+        self.active_tcp_conn = conn
+        self.recv_manifest = manifest
+        overall_bytes = 0
+        files_saved = 0
+        start_t = time.time()
+        last_ui_t = start_t
+        buf = bytearray(TRANSFER_BUF_SIZE)
+        view = memoryview(buf)
+
+        self.ui_callbacks["log"](f"[⚡ RAW TCP RECV] {len(items)} file(s) ({total_bytes / (1024*1024):.2f} MB) <- Phone")
+
+        try:
+            while True:
+                if self.is_transfer_cancelling:
+                    break
+                file_idx = struct.unpack("!I", self._recv_exact(conn, 4))[0]
+                if file_idx == TCP_END_MARKER:
+                    break
+                file_size = struct.unpack("!Q", self._recv_exact(conn, 8))[0]
+
+                if file_idx >= len(items):
+                    raise ValueError(f"Invalid file index {file_idx}")
+                rel_path = items[file_idx]["relativePath"].replace("/", os.sep)
+                target_path = os.path.join(download_dir, rel_path)
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+
+                with open(target_path, "wb", buffering=TRANSFER_BUF_SIZE) as f:
+                    remaining = file_size
+                    while remaining > 0:
+                        if self.is_transfer_cancelling:
+                            break
+                        want = min(remaining, TRANSFER_BUF_SIZE)
+                        n = conn.recv_into(view[:want], want)
+                        if n == 0:
+                            raise EOFError(f"Socket closed with {remaining} bytes left in {rel_path}")
+                        f.write(view[:n])
+                        remaining -= n
+                        overall_bytes += n
+
+                        now = time.time()
+                        if now - last_ui_t >= 0.25:
+                            elapsed = now - start_t
+                            speed = (overall_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+                            self.ui_callbacks.get("on_transfer_progress", lambda *a: None)(
+                                overall_bytes, max(total_bytes, overall_bytes, 1), rel_path, speed, "receiving"
+                            )
+                            last_ui_t = now
+
+                if not self.is_transfer_cancelling:
+                    files_saved += 1
+
+            if self.is_transfer_cancelling:
+                self.ui_callbacks["log"]("[✖] Incoming TCP transfer cancelled.")
+                self.ui_callbacks.get("on_transfer_complete", lambda *a: None)("Transfer cancelled", False)
+                return
+
+            try:
+                conn.sendall(b"OK\n")
+            except Exception:
+                pass
+
+            elapsed = time.time() - start_t
+            avg_speed = (overall_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+            self.ui_callbacks["log"](f"[✔ RECEIVED (TCP)] {files_saved} file(s) at {avg_speed:.2f} MB/s -> Downloads\\TextCast")
+            self.ui_callbacks.get("on_transfer_complete", lambda *a: None)(f"Received {files_saved} file(s) at {avg_speed:.2f} MB/s -> Downloads\\TextCast", True)
+        except Exception as e:
+            if not self.is_transfer_cancelling:
+                self.ui_callbacks["log"](f"[!] TCP receive failed: {e}")
+                self.ui_callbacks.get("on_transfer_complete", lambda *a: None)(f"Receive failed: {e}", False)
+        finally:
+            self.active_tcp_conn = None
+            self.recv_manifest = None
+            self.is_transfer_cancelling = False
+
+    def _handle_tcp_client(self, conn: socket.socket):
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, TCP_SOCK_BUF_SIZE)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, TCP_SOCK_BUF_SIZE)
+            conn.settimeout(30.0)
+
+            header = self._recv_line(conn)
+            if not header:
+                return
+            parts = header.split(" ", 1)
+            if len(parts) != 2:
+                return
+            cmd, transfer_id = parts[0].strip().upper(), parts[1].strip()
+            conn.settimeout(60.0)
+
+            if cmd == "RECV":
+                self._handle_tcp_send_to_phone(conn, transfer_id)
+            elif cmd == "SEND":
+                self._handle_tcp_recv_from_phone(conn, transfer_id)
+        except Exception as e:
+            self.ui_callbacks["log"](f"[!] TCP data channel error: {e}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def run_tcp_transfer_server(self):
+        """Dedicated raw TCP server on port 8768 for Blip-style high-speed file transfers."""
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("0.0.0.0", TCP_TRANSFER_PORT))
+            srv.listen(8)
+            srv.settimeout(1.0)
+            self.tcp_server_sock = srv
+            self.ui_callbacks["log"](f"[*] High-speed raw TCP transfer port active on {self.local_ip}:{TCP_TRANSFER_PORT}")
+        except Exception as e:
+            self.ui_callbacks["log"](f"[!] Raw TCP server bind error on {TCP_TRANSFER_PORT}: {e}")
+            return
+
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._handle_tcp_client, args=(conn,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except Exception:
+                if self.stop_event.is_set():
+                    break
+
+        try:
+            srv.close()
+        except Exception:
+            pass
+
     async def _async_main(self):
         async with websockets.serve(
             self.register_client,
             "0.0.0.0",
             WS_PORT,
-            ping_interval=25,
-            ping_timeout=60,
+            compression=None,
+            max_size=None,
+            write_limit=4 * 1024 * 1024,
+            ping_interval=None,
+            ping_timeout=None,
             close_timeout=10,
         ):
-            self.ui_callbacks["log"](f"[*] WebSocket server listening on ws://{self.local_ip}:{WS_PORT}")
+            self.ui_callbacks["log"](f"[*] WebSocket server listening on ws://{self.local_ip}:{WS_PORT} (auto-disconnect disabled)")
             self.ui_callbacks["log"](f"[*] UDP Wi-Fi discovery active on port {DISCOVERY_PORT}")
-            self.ui_callbacks["log"]("[*] Zero-compression binary streaming active")
+            self.ui_callbacks["log"](f"[*] Raw TCP streaming channel active on port {TCP_TRANSFER_PORT}")
+            if self.known_ips:
+                self.ui_callbacks["log"](f"[*] Remembered device(s): {', '.join(self.known_ips)}")
             await self.clipboard_monitor()
 
     def run_async_server(self):
@@ -958,11 +1376,19 @@ class TextCastServer:
         self.discovery_thread = threading.Thread(target=self.run_udp_discovery, daemon=True)
         self.discovery_thread.start()
 
+        self.tcp_thread = threading.Thread(target=self.run_tcp_transfer_server, daemon=True)
+        self.tcp_thread.start()
+
         self.server_thread = threading.Thread(target=self.run_async_server, daemon=True)
         self.server_thread.start()
 
     def stop(self):
         self.stop_event.set()
+        if self.tcp_server_sock:
+            try:
+                self.tcp_server_sock.close()
+            except Exception:
+                pass
         if self.loop and self.loop.is_running():
             self.loop.call_soon_threadsafe(self.loop.stop)
 
@@ -979,7 +1405,7 @@ class TransferPopup:
         self.file_var = tk.StringVar(value="Preparing...")
         self.meta_var = tk.StringVar(value="0%")
         self.pct_var = tk.StringVar(value="0%")
-        self.status_color = "#00ADB5"
+        self.status_color = "#008B94"
 
     def _ensure_window(self):
         if self.win is not None and self.win.winfo_exists():
@@ -988,7 +1414,7 @@ class TransferPopup:
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg="#1E2030", highlightbackground="#00ADB5", highlightthickness=1)
+        win.configure(bg="#FFFFFF", highlightbackground="#008B94", highlightthickness=1)
 
         width, height = 350, 146
         sw = win.winfo_screenwidth()
@@ -997,18 +1423,18 @@ class TransferPopup:
         y = max(12, sh - height - 64)
         win.geometry(f"{width}x{height}+{x}+{y}")
 
-        self.card = tk.Frame(win, bg="#1E2030", padx=14, pady=10)
+        self.card = tk.Frame(win, bg="#FFFFFF", padx=14, pady=10)
         self.card.pack(fill="both", expand=True)
 
-        top = tk.Frame(self.card, bg="#1E2030")
+        top = tk.Frame(self.card, bg="#FFFFFF")
         top.pack(fill="x")
 
         self.dir_lbl = tk.Label(
             top,
             textvariable=self.direction_var,
             font=("Segoe UI", 9, "bold"),
-            fg="#00ADB5",
-            bg="#1E2030",
+            fg="#008B94",
+            bg="#FFFFFF",
         )
         self.dir_lbl.pack(side="left")
 
@@ -1016,10 +1442,10 @@ class TransferPopup:
             top,
             text="×",
             font=("Segoe UI", 11, "bold"),
-            bg="#1E2030",
-            fg="#9AA0B8",
-            activebackground="#2E3352",
-            activeforeground="#FFFFFF",
+            bg="#FFFFFF",
+            fg="#526071",
+            activebackground="#EEF2F7",
+            activeforeground="#111827",
             relief="flat",
             bd=0,
             padx=4,
@@ -1033,8 +1459,8 @@ class TransferPopup:
             self.card,
             textvariable=self.file_var,
             font=("Segoe UI", 10, "bold"),
-            fg="#F1F2F6",
-            bg="#1E2030",
+            fg="#111827",
+            bg="#FFFFFF",
             anchor="w",
         )
         self.file_lbl.pack(fill="x", pady=(6, 4))
@@ -1042,15 +1468,15 @@ class TransferPopup:
         self.pbar = ttk.Progressbar(self.card, orient="horizontal", length=100, mode="determinate")
         self.pbar.pack(fill="x", pady=(0, 6))
 
-        bottom = tk.Frame(self.card, bg="#1E2030")
+        bottom = tk.Frame(self.card, bg="#FFFFFF")
         bottom.pack(fill="x")
 
         self.meta_lbl = tk.Label(
             bottom,
             textvariable=self.meta_var,
             font=("Segoe UI", 8),
-            fg="#9AA0B8",
-            bg="#1E2030",
+            fg="#526071",
+            bg="#FFFFFF",
         )
         self.meta_lbl.pack(side="left")
 
@@ -1058,10 +1484,10 @@ class TransferPopup:
             bottom,
             text="Cancel",
             font=("Segoe UI", 8, "bold"),
-            bg="#3F252E",
-            fg="#FF7A8A",
-            activebackground="#4E2E38",
-            activeforeground="#FF9AA6",
+            bg="#FEE2E2",
+            fg="#DC2626",
+            activebackground="#FECACA",
+            activeforeground="#B91C1C",
             relief="flat",
             padx=10,
             pady=2,
@@ -1085,14 +1511,14 @@ class TransferPopup:
         self._ensure_window()
         self.win.deiconify()
         self.win.lift()
-        self.win.configure(highlightbackground="#00ADB5")
+        self.win.configure(highlightbackground="#008B94")
 
         if direction == "receiving":
             self.direction_var.set("↓ Receiving from Phone")
-            self.dir_lbl.configure(fg="#00E676")
+            self.dir_lbl.configure(fg="#059669")
         else:
             self.direction_var.set("↑ Sending to Phone")
-            self.dir_lbl.configure(fg="#00ADB5")
+            self.dir_lbl.configure(fg="#008B94")
 
         disp = os.path.basename(current_file) if current_file else "Preparing..."
         if len(disp) > 36:
@@ -1111,8 +1537,8 @@ class TransferPopup:
 
         self.action_btn.configure(
             text="Cancel",
-            bg="#3F252E",
-            fg="#FF7A8A",
+            bg="#FEE2E2",
+            fg="#DC2626",
             command=self.on_cancel,
         )
 
@@ -1126,35 +1552,35 @@ class TransferPopup:
         self.file_var.set(disp)
 
         if success:
-            self.win.configure(highlightbackground="#00E676")
+            self.win.configure(highlightbackground="#059669")
             self.direction_var.set("✓ Transfer Complete")
-            self.dir_lbl.configure(fg="#00E676")
+            self.dir_lbl.configure(fg="#059669")
             self.pbar["value"] = 100
             self.meta_var.set("Saved in Downloads\\TextCast" if is_receive else "Delivered to Phone")
             if is_receive:
                 self.action_btn.configure(
                     text="Open Folder",
-                    bg="#15362E",
-                    fg="#00E676",
+                    bg="#ECFDF5",
+                    fg="#059669",
                     command=lambda: (self.on_open_downloads(), self.hide()),
                 )
             else:
                 self.action_btn.configure(
                     text="Dismiss",
-                    bg="#2E3352",
-                    fg="#F1F2F6",
+                    bg="#EEF2F7",
+                    fg="#111827",
                     command=self.hide,
                 )
         else:
-            self.win.configure(highlightbackground="#FF7A8A")
+            self.win.configure(highlightbackground="#DC2626")
             self.direction_var.set("✕ Transfer Stopped")
-            self.dir_lbl.configure(fg="#FF7A8A")
+            self.dir_lbl.configure(fg="#DC2626")
             self.pbar["value"] = 0
             self.meta_var.set("Tap Dismiss to close")
             self.action_btn.configure(
                 text="Dismiss",
-                bg="#2E3352",
-                fg="#F1F2F6",
+                bg="#EEF2F7",
+                fg="#111827",
                 command=self.hide,
             )
 
@@ -1179,16 +1605,19 @@ class TextCastAppUI:
         pos_y = max(0, (screen_h - win_h) // 2)
         self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
         self.root.minsize(640, min(420, win_h))
-        self.root.configure(bg="#161722")
 
-        # Color palette
-        self.bg_color = "#161722"
-        self.card_bg = "#212338"
-        self.card_border = "#2F324E"
-        self.accent_color = "#00ADB5"
-        self.text_primary = "#F1F2F6"
-        self.text_secondary = "#9AA0B8"
-        self.green_color = "#00E676"
+        # Load saved theme preference (defaults to dark mode)
+        self.theme_name = load_theme_preference()
+        self.palette = THEMES[self.theme_name]
+        self.root.configure(bg=self.palette["bg"])
+
+        self.bg_color = self.palette["bg"]
+        self.card_bg = self.palette["card_bg"]
+        self.card_border = self.palette["card_border"]
+        self.accent_color = self.palette["accent"]
+        self.text_primary = self.palette["text_primary"]
+        self.text_secondary = self.palette["text_secondary"]
+        self.green_color = self.palette["green"]
 
         self.server = TextCastServer({
             "log": self.log_from_thread,
@@ -1201,7 +1630,12 @@ class TextCastAppUI:
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
         self.context_menu_var = tk.BooleanVar(value=is_context_menu_enabled())
         self.client_count_var = tk.StringVar(value="0 devices connected")
-        self.clients_list_var = tk.StringVar(value="Waiting for Android devices to connect...")
+        initial_clients_text = (
+            "Remembered: " + ", ".join(self.server.known_ips) + " (waiting to reconnect...)"
+            if self.server.known_ips
+            else "Waiting for Android devices to connect..."
+        )
+        self.clients_list_var = tk.StringVar(value=initial_clients_text)
         self.transfer_label_var = tk.StringVar(value="Ready for file transfers")
         self.transfer_percent_var = tk.StringVar(value="0%")
         self.transfer_popup = TransferPopup(
@@ -1214,6 +1648,16 @@ class TextCastAppUI:
         self._ipc_flush_job = None
 
         self.build_ui()
+        # Apply saved theme (dark by default, or light if user toggled earlier)
+        if self.theme_name != "light":
+            self._remap_widget_colors(self.root, THEMES["light"], THEMES[self.theme_name])
+        else:
+            # Normalize pure-white placeholders to distinct light-mode tokens for clean future toggling
+            self._remap_widget_colors(
+                self.root,
+                {"#FFFFFF": "#FFFFFF", "#DCE3EC": "#DCE3EC"},
+                {"#FFFFFF": "#FFFFFF", "#DCE3EC": "#DCE3EC"},
+            )
         self.setup_tray()
 
         # Intercept window close button ('X') -> minimize to notification area
@@ -1239,10 +1683,10 @@ class TextCastAppUI:
 
     def build_ui(self):
         # Header banner
-        header = tk.Frame(self.root, bg="#1B1D2E", height=70, padx=20, pady=12)
+        header = tk.Frame(self.root, bg="#FFFFFF", height=70, padx=20, pady=12, highlightbackground="#DCE3EC", highlightthickness=1)
         header.pack(fill="x", side="top")
 
-        title_frame = tk.Frame(header, bg="#1B1D2E")
+        title_frame = tk.Frame(header, bg="#FFFFFF")
         title_frame.pack(side="left")
 
         title_lbl = tk.Label(
@@ -1250,7 +1694,7 @@ class TextCastAppUI:
             text="TextCast Server",
             font=("Segoe UI", 16, "bold"),
             fg=self.text_primary,
-            bg="#1B1D2E",
+            bg="#FFFFFF",
         )
         title_lbl.pack(anchor="w")
 
@@ -1259,31 +1703,50 @@ class TextCastAppUI:
             text="High-Speed Transfers & 2-Way Sync: PC <-> Android",
             font=("Segoe UI", 9),
             fg=self.text_secondary,
-            bg="#1B1D2E",
+            bg="#FFFFFF",
         )
         sub_lbl.pack(anchor="w")
 
-        status_badge = tk.Frame(header, bg="#15362E", padx=10, pady=4)
-        status_badge.pack(side="right")
+        header_right = tk.Frame(header, bg="#FFFFFF")
+        header_right.pack(side="right")
+
+        self.theme_btn = tk.Button(
+            header_right,
+            text="☀ Light" if self.theme_name == "dark" else "🌙 Dark",
+            font=("Segoe UI", 9, "bold"),
+            bg="#EEF2F7",
+            fg="#1E293B",
+            activebackground=self.accent_color,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self.toggle_theme,
+        )
+        self.theme_btn.pack(side="left", padx=(0, 8))
+
+        status_badge = tk.Frame(header_right, bg="#ECFDF5", padx=10, pady=4, highlightbackground="#A7F3D0", highlightthickness=1)
+        status_badge.pack(side="left")
         tk.Label(
             status_badge,
             text="● Active",
             font=("Segoe UI", 10, "bold"),
             fg=self.green_color,
-            bg="#15362E",
+            bg="#ECFDF5",
         ).pack()
 
         # Bottom Action Bar (packed before scroll area so it stays pinned at bottom)
-        bottom_bar = tk.Frame(self.root, bg="#1B1D2E", padx=20, pady=10)
+        bottom_bar = tk.Frame(self.root, bg="#FFFFFF", padx=20, pady=10, highlightbackground="#DCE3EC", highlightthickness=1)
         bottom_bar.pack(fill="x", side="bottom")
 
         hide_btn = tk.Button(
             bottom_bar,
             text="Hide to Notification Area",
             font=("Segoe UI", 9, "bold"),
-            bg="#00ADB5",
+            bg="#008B94",
             fg="#FFFFFF",
-            activebackground="#008B91",
+            activebackground="#007078",
             activeforeground="#FFFFFF",
             relief="flat",
             padx=14,
@@ -1297,10 +1760,10 @@ class TextCastAppUI:
             bottom_bar,
             text="Exit Server",
             font=("Segoe UI", 9),
-            bg="#3F252E",
-            fg="#FF7A8A",
-            activebackground="#4E2E38",
-            activeforeground="#FF9AA6",
+            bg="#FEE2E2",
+            fg="#DC2626",
+            activebackground="#FECACA",
+            activeforeground="#B91C1C",
             relief="flat",
             padx=14,
             pady=6,
@@ -1389,7 +1852,7 @@ class TextCastAppUI:
             ip_row,
             text=self.server.local_ip,
             font=("Consolas", 13, "bold"),
-            fg="#FFFFFF",
+            fg="#111827",
             bg=self.card_bg,
             padx=8,
         )
@@ -1399,8 +1862,8 @@ class TextCastAppUI:
             ip_row,
             text="Copy IP",
             font=("Segoe UI", 8),
-            bg="#2E3352",
-            fg="#FFFFFF",
+            bg="#EEF2F7",
+            fg="#1E293B",
             activebackground=self.accent_color,
             activeforeground="#FFFFFF",
             relief="flat",
@@ -1469,8 +1932,8 @@ class TextCastAppUI:
             btn_row,
             text="📁 Send Files to Phone",
             font=("Segoe UI", 9, "bold"),
-            bg="#2E3352",
-            fg="#FFFFFF",
+            bg="#EEF2F7",
+            fg="#1E293B",
             activebackground=self.accent_color,
             activeforeground="#FFFFFF",
             relief="flat",
@@ -1485,8 +1948,8 @@ class TextCastAppUI:
             btn_row,
             text="📂 Send Folder to Phone",
             font=("Segoe UI", 9, "bold"),
-            bg="#2E3352",
-            fg="#FFFFFF",
+            bg="#EEF2F7",
+            fg="#1E293B",
             activebackground=self.accent_color,
             activeforeground="#FFFFFF",
             relief="flat",
@@ -1501,10 +1964,10 @@ class TextCastAppUI:
             btn_row,
             text="✖ Cancel",
             font=("Segoe UI", 9),
-            bg="#3F252E",
-            fg="#FF7A8A",
-            activebackground="#4E2E38",
-            activeforeground="#FF9AA6",
+            bg="#FEE2E2",
+            fg="#DC2626",
+            activebackground="#FECACA",
+            activeforeground="#B91C1C",
             relief="flat",
             padx=8,
             pady=4,
@@ -1517,7 +1980,7 @@ class TextCastAppUI:
             btn_row,
             text="📥 Received Files",
             font=("Segoe UI", 9),
-            bg="#2E3352",
+            bg="#EEF2F7",
             fg=self.text_secondary,
             activebackground=self.accent_color,
             activeforeground="#FFFFFF",
@@ -1532,8 +1995,8 @@ class TextCastAppUI:
         # Visual Drag-and-Drop Target Zone
         drop_zone = tk.Frame(
             card_transfer,
-            bg="#1B1D2E",
-            highlightbackground="#00ADB5",
+            bg="#F0FDFA",
+            highlightbackground="#008B94",
             highlightthickness=1,
             padx=12,
             pady=8,
@@ -1546,7 +2009,7 @@ class TextCastAppUI:
             text="📥 Drag & Drop Files or Folders Here to Send to Phone",
             font=("Segoe UI", 9, "bold"),
             fg=self.accent_color,
-            bg="#1B1D2E",
+            bg="#F0FDFA",
         )
         drop_label.pack()
 
@@ -1599,7 +2062,7 @@ class TextCastAppUI:
             font=("Segoe UI", 9),
             fg=self.text_primary,
             bg=self.card_bg,
-            selectcolor="#1B1D2E",
+            selectcolor="#FFFFFF",
             activebackground=self.card_bg,
             activeforeground=self.text_primary,
             command=self.on_toggle_startup,
@@ -1614,7 +2077,7 @@ class TextCastAppUI:
             font=("Segoe UI", 9),
             fg=self.text_primary,
             bg=self.card_bg,
-            selectcolor="#1B1D2E",
+            selectcolor="#FFFFFF",
             activebackground=self.card_bg,
             activeforeground=self.text_primary,
             command=self.on_toggle_context_menu,
@@ -1640,7 +2103,7 @@ class TextCastAppUI:
             log_hdr,
             text="Clear",
             font=("Segoe UI", 8),
-            bg="#2E3352",
+            bg="#EEF2F7",
             fg=self.text_secondary,
             relief="flat",
             padx=6,
@@ -1652,16 +2115,66 @@ class TextCastAppUI:
 
         self.log_text = tk.Text(
             card4,
-            bg="#161722",
-            fg="#AAB0CC",
+            bg="#F8FAFC",
+            fg="#334155",
             font=("Consolas", 9),
             relief="flat",
+            highlightbackground="#E2E8F0",
+            highlightthickness=1,
             wrap="word",
             height=6,
             padx=8,
             pady=8,
         )
         self.log_text.pack(fill="both", expand=True)
+
+    def _remap_widget_colors(self, widget, old_palette: dict, new_palette: dict):
+        """Recursively remap widget colors from old_palette to new_palette."""
+        if old_palette is THEMES["light"] or old_palette is THEMES["dark"]:
+            cmap = {old_palette[k].lower(): new_palette[k] for k in old_palette if k in new_palette}
+        else:
+            cmap = {k.lower(): v for k, v in new_palette.items()}
+
+        color_opts = ("bg", "fg", "activebackground", "activeforeground", "highlightbackground", "selectcolor")
+        for opt in color_opts:
+            try:
+                cur = str(widget.cget(opt)).lower()
+                # Preserve white button text / checkbox fill when remapping surface white (#FFFFFF)
+                if cur == "#ffffff" and opt in ("fg", "activeforeground"):
+                    continue
+                if cur in cmap:
+                    widget.configure(**{opt: cmap[cur]})
+            except Exception:
+                pass
+
+        for child in widget.winfo_children():
+            self._remap_widget_colors(child, old_palette, new_palette)
+
+    def toggle_theme(self):
+        """Toggle between dark and light mode and remember the choice."""
+        old_theme = self.theme_name
+        new_theme = "light" if old_theme == "dark" else "dark"
+        self.theme_name = new_theme
+        self.palette = THEMES[new_theme]
+        save_theme_preference(new_theme)
+
+        self.bg_color = self.palette["bg"]
+        self.card_bg = self.palette["card_bg"]
+        self.card_border = self.palette["card_border"]
+        self.accent_color = self.palette["accent"]
+        self.text_primary = self.palette["text_primary"]
+        self.text_secondary = self.palette["text_secondary"]
+        self.green_color = self.palette["green"]
+
+        self._remap_widget_colors(self.root, THEMES[old_theme], THEMES[new_theme])
+        if hasattr(self, "theme_btn"):
+            self.theme_btn.configure(text="☀ Light" if new_theme == "dark" else "🌙 Dark")
+        if hasattr(self, "transfer_popup") and self.transfer_popup.win is not None:
+            try:
+                if self.transfer_popup.win.winfo_exists():
+                    self._remap_widget_colors(self.transfer_popup.win, THEMES[old_theme], THEMES[new_theme])
+            except Exception:
+                pass
 
     def create_card(self, parent):
         return tk.Frame(
@@ -1723,7 +2236,10 @@ class TextCastAppUI:
         count = len(client_ips)
         if count == 0:
             self.client_count_var.set("0 devices connected")
-            self.clients_list_var.set("Waiting for Android devices to connect...")
+            if self.server.known_ips:
+                self.clients_list_var.set("Remembered: " + ", ".join(self.server.known_ips) + " (waiting to reconnect...)")
+            else:
+                self.clients_list_var.set("Waiting for Android devices to connect...")
         else:
             self.client_count_var.set(f"{count} device{'s' if count > 1 else ''} connected")
             self.clients_list_var.set("Active: " + ", ".join(client_ips))

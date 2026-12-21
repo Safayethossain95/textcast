@@ -233,8 +233,14 @@ class TextCastHomePageState extends State<TextCastHomePage>
   }
 
   void _initFileTransferServices() {
-    _fileSenderService = FileSenderService(sendToSocket: _sendSocketMessage);
-    _fileReceiverService = FileReceiverService(sendToSocket: _sendSocketMessage);
+    _fileSenderService = FileSenderService(
+      sendToSocket: _sendSocketMessage,
+      getPeerIp: () => _connectedServer?.ip,
+    );
+    _fileReceiverService = FileReceiverService(
+      sendToSocket: _sendSocketMessage,
+      getPeerIp: () => _connectedServer?.ip,
+    );
 
     _senderSub = _fileSenderService.progressStream.listen((prog) {
       _onTransferProgressUpdate(prog, isSending: true);
@@ -526,6 +532,7 @@ class TextCastHomePageState extends State<TextCastHomePage>
         relativePath: fi.name ?? 'shared_${DateTime.now().millisecondsSinceEpoch}',
         size: fi.size,
         openRead: () => AndroidStorageShareService.openUriStream(fi.uri!),
+        sourceUri: fi.uri,
       )).toList();
 
       await _fileSenderService.startTransferWithItems(transferItems);

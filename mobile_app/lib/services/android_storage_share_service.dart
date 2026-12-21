@@ -35,8 +35,11 @@ class AndroidStorageShareService {
   static const MethodChannel _channel = MethodChannel('com.textcast.mobile_app/storage_share');
   static final StreamController<List<SharedItem>> _shareController =
       StreamController<List<SharedItem>>.broadcast();
+  static final StreamController<Map<dynamic, dynamic>> _tcpProgressController =
+      StreamController<Map<dynamic, dynamic>>.broadcast();
 
   static Stream<List<SharedItem>> get onShareReceived => _shareController.stream;
+  static Stream<Map<dynamic, dynamic>> get onTcpProgress => _tcpProgressController.stream;
   static bool _initialized = false;
 
   static void init() {
@@ -52,6 +55,11 @@ class AndroidStorageShareService {
             .toList();
         if (items.isNotEmpty && !_shareController.isClosed) {
           _shareController.add(items);
+        }
+      } else if (call.method == 'onTcpTransferProgress') {
+        final map = call.arguments;
+        if (map is Map && !_tcpProgressController.isClosed) {
+          _tcpProgressController.add(map);
         }
       }
     });
@@ -139,6 +147,52 @@ class AndroidStorageShareService {
       await _channel.invokeMethod('cancelDownloadFile', {
         'sinkId': sinkId,
       });
+    } catch (_) {}
+  }
+
+  /// Start native Kotlin raw TCP receive (Blip-style fast path)
+  static Future<bool> startTcpReceive({
+    required String host,
+    required int port,
+    required String transferId,
+    required List<Map<String, dynamic>> items,
+    required int totalBytes,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    final res = await _channel.invokeMethod<bool>('startTcpReceive', {
+      'host': host,
+      'port': port,
+      'transferId': transferId,
+      'items': items,
+      'totalBytes': totalBytes,
+    });
+    return res ?? false;
+  }
+
+  /// Start native Kotlin raw TCP send (Blip-style fast path)
+  static Future<bool> startTcpSend({
+    required String host,
+    required int port,
+    required String transferId,
+    required List<Map<String, dynamic>> items,
+    required int totalBytes,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    final res = await _channel.invokeMethod<bool>('startTcpSend', {
+      'host': host,
+      'port': port,
+      'transferId': transferId,
+      'items': items,
+      'totalBytes': totalBytes,
+    });
+    return res ?? false;
+  }
+
+  /// Cancel any active native TCP transfer immediately
+  static Future<void> cancelTcpTransfer() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('cancelTcpTransfer');
     } catch (_) {}
   }
 }

@@ -22,11 +22,19 @@ import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
@@ -41,6 +49,11 @@ class MainActivity : FlutterActivity() {
     private val activeInputStreams = ConcurrentHashMap<Int, InputStream>()
     private val activeOutputStreams = ConcurrentHashMap<Int, StreamSinkHolder>()
     private val streamIdGenerator = AtomicInteger(100)
+
+    // Native raw TCP streaming engine state (Blip-style fast path)
+    private val activeTcpCancelled = AtomicBoolean(false)
+    @Volatile
+    private var activeTcpSocket: Socket? = null
 
     data class StreamSinkHolder(
         val outputStream: OutputStream,
@@ -257,6 +270,42 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(true)
                     }
+                    "startTcpReceive" -> {
+                        val host = call.argument<String>("host") ?: ""
+                        val port = call.argument<Int>("port") ?: 8768
+                        val transferId = call.argument<String>("transferId") ?: ""
+                        val totalBytes = (call.argument<Number>("totalBytes") ?: 0L).toLong()
+                        @Suppress("UNCHECKED_CAST")
+                        val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
+                        if (host.isBlank() || transferId.isBlank()) {
+                            result.error("INVALID_ARGS", "host and transferId are required", null)
+                            return@setMethodCallHandler
+                        }
+                        startTcpReceiveThread(host, port, transferId, items, totalBytes)
+                        result.success(true)
+                    }
+                    "startTcpSend" -> {
+                        val host = call.argument<String>("host") ?: ""
+                        val port = call.argument<Int>("port") ?: 8768
+                        val transferId = call.argument<String>("transferId") ?: ""
+                        val totalBytes = (call.argument<Number>("totalBytes") ?: 0L).toLong()
+                        @Suppress("UNCHECKED_CAST")
+                        val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
+                        if (host.isBlank() || transferId.isBlank()) {
+                            result.error("INVALID_ARGS", "host and transferId are required", null)
+                            return@setMethodCallHandler
+                        }
+                        startTcpSendThread(host, port, transferId, items, totalBytes)
+                        result.success(true)
+                    }
+                    "cancelTcpTransfer" -> {
+                        activeTcpCancelled.set(true)
+                        try {
+                            activeTcpSocket?.close()
+                        } catch (_: Exception) {}
+                        activeTcpSocket = null
+                        result.success(true)
+                    }
                     else -> {
                         result.notImplemented()
                     }
@@ -459,6 +508,293 @@ class MainActivity : FlutterActivity() {
 
             nm.notify(4103, builder.build())
         } catch (_: Exception) {}
+    }
+
+    private fun emitTcpProgress(
+        direction: String,
+        state: String,
+        currentFileIndex: Int,
+        totalFiles: Int,
+        currentFileName: String,
+        bytesTransferred: Long,
+        totalBytes: Long,
+        speedMBs: Double,
+        errorMessage: String? = null
+    ) {
+        val payload = hashMapOf<String, Any?>(
+            "direction" to direction,
+            "state" to state,
+            "currentFileIndex" to currentFileIndex,
+            "totalFiles" to totalFiles,
+            "currentFileName" to currentFileName,
+            "bytesTransferred" to bytesTransferred,
+            "totalBytes" to totalBytes,
+            "speedMBs" to speedMBs,
+            "errorMessage" to errorMessage
+        )
+        runOnUiThread {
+            try {
+                storageShareChannel?.invokeMethod("onTcpTransferProgress", payload)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun startTcpReceiveThread(
+        host: String,
+        port: Int,
+        transferId: String,
+        items: List<Map<String, Any?>>,
+        totalBytes: Long
+    ) {
+        activeTcpCancelled.set(false)
+        Thread {
+            val bufSize = 2 * 1024 * 1024
+            val buffer = ByteArray(bufSize)
+            var socket: Socket? = null
+            var bytesTotal = 0L
+            var filesSaved = 0
+            val totalFiles = items.size
+            val startNs = System.nanoTime()
+            var lastUiNs = startNs
+            var currentHolder: StreamSinkHolder? = null
+
+            try {
+                emitTcpProgress("receive", "transferring", 0, totalFiles, "Connecting fast channel...", 0L, totalBytes, 0.0)
+                socket = Socket()
+                socket.tcpNoDelay = true
+                socket.receiveBufferSize = 4 * 1024 * 1024
+                socket.connect(InetSocketAddress(host, port), 5000)
+                socket.soTimeout = 60000
+                activeTcpSocket = socket
+
+                val out = socket.getOutputStream()
+                out.write("RECV $transferId\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+
+                val din = DataInputStream(BufferedInputStream(socket.getInputStream(), bufSize))
+
+                while (!activeTcpCancelled.get()) {
+                    val fileIdx = din.readInt()
+                    if (fileIdx == -1) { // 0xFFFFFFFF end marker
+                        break
+                    }
+                    val fileSize = din.readLong()
+                    if (fileIdx < 0 || fileIdx >= totalFiles) {
+                        throw IllegalStateException("Invalid file index $fileIdx")
+                    }
+                    val relPath = (items[fileIdx]["relativePath"] as? String) ?: "download_${System.currentTimeMillis()}"
+                    val holder = createMediaStoreFile(relPath, "application/octet-stream")
+                    currentHolder = holder
+                    val sinkOut = BufferedOutputStream(holder.outputStream, bufSize)
+
+                    var remaining = fileSize
+                    while (remaining > 0 && !activeTcpCancelled.get()) {
+                        val toRead = if (remaining > bufSize) bufSize else remaining.toInt()
+                        val n = din.read(buffer, 0, toRead)
+                        if (n <= 0) {
+                            throw IllegalStateException("Socket closed with $remaining bytes left in $relPath")
+                        }
+                        sinkOut.write(buffer, 0, n)
+                        remaining -= n
+                        bytesTotal += n
+
+                        val nowNs = System.nanoTime()
+                        if (nowNs - lastUiNs >= 250_000_000L) {
+                            val elapsedSec = (nowNs - startNs) / 1_000_000_000.0
+                            val speed = if (elapsedSec > 0) (bytesTotal / (1024.0 * 1024.0)) / elapsedSec else 0.0
+                            emitTcpProgress("receive", "transferring", fileIdx + 1, totalFiles, relPath, bytesTotal, totalBytes, speed)
+                            lastUiNs = nowNs
+                        }
+                    }
+
+                    if (activeTcpCancelled.get()) {
+                        try {
+                            sinkOut.close()
+                            if (holder.uri != null) contentResolver.delete(holder.uri, null, null)
+                            else if (holder.legacyFile != null && holder.legacyFile.exists()) holder.legacyFile.delete()
+                        } catch (_: Exception) {}
+                        currentHolder = null
+                        break
+                    }
+
+                    sinkOut.flush()
+                    sinkOut.close()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && holder.uri != null) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        }
+                        contentResolver.update(holder.uri, values, null, null)
+                    } else if (holder.legacyFile != null) {
+                        MediaScannerConnection.scanFile(this@MainActivity, arrayOf(holder.legacyFile.absolutePath), null, null)
+                    }
+                    currentHolder = null
+                    filesSaved++
+                }
+
+                if (activeTcpCancelled.get()) {
+                    emitTcpProgress("receive", "cancelled", filesSaved, totalFiles, "", bytesTotal, totalBytes, 0.0, "Transfer cancelled")
+                    return@Thread
+                }
+
+                try {
+                    out.write("OK\n".toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } catch (_: Exception) {}
+
+                val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                val avgSpeed = if (elapsedSec > 0) (bytesTotal / (1024.0 * 1024.0)) / elapsedSec else 0.0
+                emitTcpProgress(
+                    "receive",
+                    "completed",
+                    filesSaved,
+                    totalFiles,
+                    "Saved $filesSaved file(s) to Downloads/TextCast (${String.format("%.1f", avgSpeed)} MB/s)",
+                    bytesTotal,
+                    totalBytes,
+                    avgSpeed
+                )
+            } catch (e: Exception) {
+                try {
+                    currentHolder?.let { h ->
+                        h.outputStream.close()
+                        if (h.uri != null) contentResolver.delete(h.uri, null, null)
+                        else if (h.legacyFile != null && h.legacyFile.exists()) h.legacyFile.delete()
+                    }
+                } catch (_: Exception) {}
+                if (activeTcpCancelled.get()) {
+                    emitTcpProgress("receive", "cancelled", filesSaved, totalFiles, "", bytesTotal, totalBytes, 0.0, "Transfer cancelled")
+                } else {
+                    Log.e("TextCastTCP", "TCP receive failed", e)
+                    emitTcpProgress("receive", "failed", filesSaved, totalFiles, "", bytesTotal, totalBytes, 0.0, "Receive failed: ${e.message}")
+                }
+            } finally {
+                activeTcpSocket = null
+                try {
+                    socket?.close()
+                } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun startTcpSendThread(
+        host: String,
+        port: Int,
+        transferId: String,
+        items: List<Map<String, Any?>>,
+        totalBytes: Long
+    ) {
+        activeTcpCancelled.set(false)
+        Thread {
+            val bufSize = 2 * 1024 * 1024
+            val buffer = ByteArray(bufSize)
+            var socket: Socket? = null
+            var bytesTotal = 0L
+            val totalFiles = items.size
+            val startNs = System.nanoTime()
+            var lastUiNs = startNs
+
+            try {
+                emitTcpProgress("send", "transferring", 0, totalFiles, "Connecting fast channel...", 0L, totalBytes, 0.0)
+                socket = Socket()
+                socket.tcpNoDelay = true
+                socket.sendBufferSize = 4 * 1024 * 1024
+                socket.connect(InetSocketAddress(host, port), 5000)
+                socket.soTimeout = 60000
+                activeTcpSocket = socket
+
+                val rawOut = socket.getOutputStream()
+                rawOut.write("SEND $transferId\n".toByteArray(Charsets.UTF_8))
+                rawOut.flush()
+
+                val dout = DataOutputStream(BufferedOutputStream(rawOut, bufSize))
+
+                for (i in items.indices) {
+                    if (activeTcpCancelled.get()) break
+                    val item = items[i]
+                    val fileIdx = (item["index"] as? Number)?.toInt() ?: i
+                    val relPath = (item["relativePath"] as? String) ?: "file_$i"
+                    val declaredSize = (item["size"] as? Number)?.toLong() ?: 0L
+                    val sourceUri = item["uri"] as? String
+                    val sourcePath = item["path"] as? String
+
+                    var actualSize = declaredSize
+                    val inputStream: InputStream = when {
+                        !sourcePath.isNullOrEmpty() -> {
+                            val f = File(sourcePath)
+                            if (f.exists()) actualSize = f.length()
+                            FileInputStream(f)
+                        }
+                        !sourceUri.isNullOrEmpty() -> {
+                            val uri = Uri.parse(sourceUri)
+                            contentResolver.openInputStream(uri)
+                                ?: throw IllegalStateException("Cannot open URI: $sourceUri")
+                        }
+                        else -> throw IllegalStateException("No source path or URI for $relPath")
+                    }
+
+                    inputStream.use { ins ->
+                        dout.writeInt(fileIdx)
+                        dout.writeLong(actualSize)
+                        var remaining = actualSize
+                        while (remaining > 0 && !activeTcpCancelled.get()) {
+                            val toRead = if (remaining > bufSize) bufSize else remaining.toInt()
+                            val n = ins.read(buffer, 0, toRead)
+                            if (n <= 0) break
+                            dout.write(buffer, 0, n)
+                            remaining -= n
+                            bytesTotal += n
+
+                            val nowNs = System.nanoTime()
+                            if (nowNs - lastUiNs >= 250_000_000L) {
+                                val elapsedSec = (nowNs - startNs) / 1_000_000_000.0
+                                val speed = if (elapsedSec > 0) (bytesTotal / (1024.0 * 1024.0)) / elapsedSec else 0.0
+                                emitTcpProgress("send", "transferring", i + 1, totalFiles, relPath, bytesTotal, totalBytes, speed)
+                                lastUiNs = nowNs
+                            }
+                        }
+                    }
+                }
+
+                if (activeTcpCancelled.get()) {
+                    emitTcpProgress("send", "cancelled", 0, totalFiles, "", bytesTotal, totalBytes, 0.0, "Transfer cancelled")
+                    return@Thread
+                }
+
+                dout.writeInt(-1) // 0xFFFFFFFF end marker
+                dout.flush()
+
+                // Wait briefly for server ACK ("OK\n")
+                try {
+                    socket.soTimeout = 10000
+                    socket.getInputStream().read()
+                } catch (_: Exception) {}
+
+                val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                val avgSpeed = if (elapsedSec > 0) (bytesTotal / (1024.0 * 1024.0)) / elapsedSec else 0.0
+                emitTcpProgress(
+                    "send",
+                    "completed",
+                    totalFiles,
+                    totalFiles,
+                    "Sent $totalFiles file(s) at ${String.format("%.1f", avgSpeed)} MB/s",
+                    bytesTotal,
+                    totalBytes,
+                    avgSpeed
+                )
+            } catch (e: Exception) {
+                if (activeTcpCancelled.get()) {
+                    emitTcpProgress("send", "cancelled", 0, totalFiles, "", bytesTotal, totalBytes, 0.0, "Transfer cancelled")
+                } else {
+                    Log.e("TextCastTCP", "TCP send failed", e)
+                    emitTcpProgress("send", "failed", 0, totalFiles, "", bytesTotal, totalBytes, 0.0, "Send failed: ${e.message}")
+                }
+            } finally {
+                activeTcpSocket = null
+                try {
+                    socket?.close()
+                } catch (_: Exception) {}
+            }
+        }.start()
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {

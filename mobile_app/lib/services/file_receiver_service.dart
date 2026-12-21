@@ -18,8 +18,10 @@ class DigestSink implements Sink<Digest> {
 
 class FileReceiverService {
   final void Function(dynamic message) sendToSocket;
+  final String? Function()? getPeerIp;
   final StreamController<TransferProgress> _progressController =
       StreamController<TransferProgress>.broadcast();
+  StreamSubscription<Map<dynamic, dynamic>>? _tcpSub;
 
   Stream<TransferProgress> get progressStream => _progressController.stream;
 
@@ -62,7 +64,41 @@ class FileReceiverService {
     return next;
   }
 
-  FileReceiverService({required this.sendToSocket});
+  FileReceiverService({required this.sendToSocket, this.getPeerIp}) {
+    if (Platform.isAndroid) {
+      _tcpSub = AndroidStorageShareService.onTcpProgress.listen((map) {
+        if (map['direction'] != 'receive') return;
+        final stateStr = map['state']?.toString() ?? 'transferring';
+        TransferState state;
+        switch (stateStr) {
+          case 'negotiating':
+            state = TransferState.negotiating;
+            break;
+          case 'completed':
+            state = TransferState.completed;
+            break;
+          case 'cancelled':
+            state = TransferState.cancelled;
+            break;
+          case 'failed':
+            state = TransferState.failed;
+            break;
+          default:
+            state = TransferState.transferring;
+        }
+        _emitProgress(
+          state: state,
+          currentFileIndex: (map['currentFileIndex'] as num?)?.toInt() ?? 0,
+          totalFiles: (map['totalFiles'] as num?)?.toInt() ?? 0,
+          currentFileName: map['currentFileName']?.toString() ?? '',
+          bytesTransferred: (map['bytesTransferred'] as num?)?.toInt() ?? 0,
+          totalBytes: (map['totalBytes'] as num?)?.toInt() ?? 0,
+          speedMBs: (map['speedMBs'] as num?)?.toDouble() ?? 0.0,
+          errorMessage: map['errorMessage']?.toString(),
+        );
+      });
+    }
+  }
 
   /// Resolve default storage directory for incoming files
   Future<String> getDefaultDownloadDir() async {
@@ -133,7 +169,31 @@ class FileReceiverService {
           speedMBs: 0,
         );
 
-        // Auto-accept transfer and send acceptance back
+        final peerIp = getPeerIp?.call();
+        final tcpPort = (msg['tcpPort'] as num?)?.toInt();
+        if (Platform.isAndroid &&
+            msg['transport'] == 'tcp' &&
+            tcpPort != null &&
+            peerIp != null &&
+            peerIp.isNotEmpty) {
+          final tcpItems = _currentManifest!.items
+              .map((it) => {
+                    'index': it.index,
+                    'relativePath': it.relativePath,
+                    'size': it.size,
+                  })
+              .toList();
+          await AndroidStorageShareService.startTcpReceive(
+            host: peerIp,
+            port: tcpPort,
+            transferId: _currentManifest!.transferId,
+            items: tcpItems,
+            totalBytes: _currentManifest!.totalBytes,
+          );
+          return;
+        }
+
+        // Auto-accept transfer and send acceptance back (WebSocket fallback)
         sendToSocket(jsonEncode({
           'cmd': 'FILE_ACCEPT',
           'transferId': _currentManifest!.transferId,
@@ -366,6 +426,9 @@ class FileReceiverService {
       } catch (_) {}
     }
 
+    if (Platform.isAndroid) {
+      await AndroidStorageShareService.cancelTcpTransfer();
+    }
     if (notifyRemote && _currentManifest != null) {
       sendToSocket(jsonEncode({
         'cmd': 'TRANSFER_CANCEL',
@@ -418,6 +481,7 @@ class FileReceiverService {
   }
 
   void dispose() {
+    _tcpSub?.cancel();
     _progressController.close();
   }
 }
