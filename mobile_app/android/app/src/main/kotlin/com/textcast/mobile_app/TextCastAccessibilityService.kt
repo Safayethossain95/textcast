@@ -25,6 +25,7 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
     private var clipboardManager: ClipboardManager? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastTriggerTimeMs: Long = 0L
+    private var lastSelectionToolbarMs: Long = 0L
     private var overlayInFlight = false
     private var activeOverlayView: View? = null
 
@@ -44,15 +45,65 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
+        val pkg = event.packageName?.toString() ?: ""
         // Ignore events from our own app to prevent feedback loops
-        if (event.packageName?.toString() == packageName) return
+        if (pkg == packageName) return
 
+        val cls = event.className?.toString()?.lowercase() ?: ""
         val eventText = buildString {
             event.text?.forEach { append(it).append(' ') }
             event.contentDescription?.let { append(it) }
         }.lowercase()
 
         when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                val wc = event.windowChanges
+                val isRelevantChange = (wc and AccessibilityEvent.WINDOWS_CHANGE_ADDED) != 0 ||
+                    (wc and AccessibilityEvent.WINDOWS_CHANGE_TITLE) != 0
+                if (isRelevantChange && hasClipboardOverlayWindow()) {
+                    Log.i(tag, "SystemUI ClipboardOverlay window detected")
+                    mainHandler.postDelayed({ triggerClipboardRead() }, 120L)
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                // Track when a text-selection toolbar (Copy / Select all) opens (e.g. Chrome/WebView)
+                if (eventText.contains("copy") && eventText.contains("select all")) {
+                    lastSelectionToolbarMs = System.currentTimeMillis()
+                    Log.i(tag, "Selection toolbar opened in $pkg")
+                }
+
+                // Android 13-15 shows SystemUI's ClipboardOverlay (FrameLayout) whenever
+                // ANY app copies text — even apps like Google Messages or Chrome that show
+                // no toast and emit no "copy" button click event.
+                val isSysUiOverlay = pkg == "com.android.systemui" && cls == "android.widget.framelayout"
+                val recentlyOpenedSelection = (System.currentTimeMillis() - lastSelectionToolbarMs) in 0..10_000L
+                val isNonClipboardSysUi = eventText.contains("lock screen") ||
+                    eventText.contains("notification") ||
+                    eventText.contains("quick settings") ||
+                    eventText.contains("volume") ||
+                    eventText.contains("navigation") ||
+                    eventText.contains("status bar") ||
+                    eventText.contains("keyguard") ||
+                    eventText.contains("power") ||
+                    eventText.contains("screenshot") ||
+                    eventText.contains("bouncer") ||
+                    eventText.contains("app list") ||
+                    eventText.contains("recent")
+                val isClipboardOverlayEvent = pkg == "com.android.systemui" && (
+                    cls.contains("clipboard") ||
+                        eventText.contains("copied") ||
+                        eventText.contains("clipboard") ||
+                        eventText.contains("কপি") ||
+                        eventText.contains("ticking") ||
+                        (isSysUiOverlay && recentlyOpenedSelection) ||
+                        (isSysUiOverlay && !isNonClipboardSysUi && eventText.isBlank())
+                    )
+                if (isClipboardOverlayEvent) {
+                    lastSelectionToolbarMs = 0L
+                    Log.i(tag, "SystemUI clipboard overlay detected: cls=$cls text=$eventText")
+                    mainHandler.postDelayed({ triggerClipboardRead() }, 120L)
+                }
+            }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 if (eventText.contains("copy") ||
                     eventText.contains("copied") ||
@@ -61,17 +112,34 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
                     eventText.contains("কপি") ||
                     eventText.contains("কাট")
                 ) {
+                    Log.i(tag, "Copy click detected: pkg=$pkg text=$eventText")
                     mainHandler.postDelayed({ triggerClipboardRead() }, 200L)
                 }
             }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
+                // Ignore Android's own "TextCast pasted from your clipboard" notice
+                if (eventText.contains("pasted from your clipboard") || eventText.contains("textcast pasted")) {
+                    return
+                }
                 if (eventText.contains("copied") ||
                     eventText.contains("clipboard") ||
                     eventText.contains("কপি")
                 ) {
+                    Log.i(tag, "Copy notification detected: pkg=$pkg text=$eventText")
                     mainHandler.postDelayed({ triggerClipboardRead() }, 150L)
                 }
             }
+        }
+    }
+
+    private fun hasClipboardOverlayWindow(): Boolean {
+        return try {
+            windows?.any { win ->
+                val title = win.title?.toString()?.lowercase() ?: ""
+                title.contains("clipboard")
+            } ?: false
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -153,6 +221,7 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
         mainHandler.postDelayed({
             val firstTry = tryReadDirectClipboard()
             if (firstTry.isNotEmpty()) {
+                Log.i(tag, "Overlay read succeeded (first try)")
                 removeActiveOverlay()
                 handleReadText(firstTry)
                 return@postDelayed
@@ -163,8 +232,10 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
                 val secondTry = tryReadDirectClipboard()
                 removeActiveOverlay()
                 if (secondTry.isNotEmpty()) {
+                    Log.i(tag, "Overlay read succeeded (retry)")
                     handleReadText(secondTry)
                 } else {
+                    Log.w(tag, "Overlay read returned empty; launching trampoline fallback")
                     launchTrampolineFallback()
                 }
             }, 120L)

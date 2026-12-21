@@ -540,13 +540,16 @@ class TextCastHomePageState extends State<TextCastHomePage>
     super.dispose();
   }
 
+  bool _isAppResumed = true;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    _isAppResumed = state == AppLifecycleState.resumed;
+    if (_isAppResumed) {
       _checkAccessibilityStatus();
       if (_autoSyncPhoneClipboard) {
         Future.delayed(const Duration(milliseconds: 200), () {
-          if (mounted && _connectionStatus == ConnectionStatus.connected) {
+          if (mounted && _isAppResumed && _connectionStatus == ConnectionStatus.connected) {
             _checkPhoneClipboard();
           }
         });
@@ -581,9 +584,9 @@ class TextCastHomePageState extends State<TextCastHomePage>
 
   void _startClipboardWatcher() {
     _clipboardPollTimer?.cancel();
-    // Polls clipboard every 750ms while app is open and connected to detect phone copy
+    // Polls clipboard every 750ms ONLY while app is in foreground (prevents background ClipboardService spam)
     _clipboardPollTimer = Timer.periodic(const Duration(milliseconds: 750), (_) {
-      if (_autoSyncPhoneClipboard && _connectionStatus == ConnectionStatus.connected) {
+      if (_isAppResumed && _autoSyncPhoneClipboard && _connectionStatus == ConnectionStatus.connected) {
         _checkPhoneClipboard();
       }
     });
