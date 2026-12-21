@@ -36,6 +36,11 @@ dependencies:
   cupertino_icons: ^1.0.8
   web_socket_channel: ^3.0.3
   shared_preferences: ^2.5.6
+  crypto: ^3.0.8
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  desktop_drop: ^0.8.4
+  file_picker: ^13.3.3
 
 dev_dependencies:
   flutter_test:

@@ -6,9 +6,28 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/status.dart' as ws_status;
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:file_picker/file_picker.dart';
+import 'services/transfer_models.dart';
+import 'services/file_sender_service.dart';
+import 'services/file_receiver_service.dart';
+import 'services/local_server_service.dart';
+import 'services/single_instance_service.dart';
+import 'services/windows_registry_service.dart';
+import 'services/android_storage_share_service.dart';
 
-void main() {
+final GlobalKey<TextCastHomePageState> textCastHomeKey = GlobalKey<TextCastHomePageState>();
+
+void main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  if (Platform.isWindows) {
+    final isPrimary = await SingleInstanceService.init(args, (paths) {
+      textCastHomeKey.currentState?.handleExternalFiles(paths);
+    });
+    if (!isPrimary) return;
+  }
+
   runApp(const TextCastApp());
 }
 
@@ -36,7 +55,7 @@ class TextCastApp extends StatelessWidget {
         ),
         scaffoldBackgroundColor: const Color(0xFF12141E),
       ),
-      home: const TextCastHomePage(),
+      home: TextCastHomePage(key: textCastHomeKey),
     );
   }
 }
@@ -84,10 +103,10 @@ class TextCastHomePage extends StatefulWidget {
   const TextCastHomePage({super.key});
 
   @override
-  State<TextCastHomePage> createState() => _TextCastHomePageState();
+  TextCastHomePageState createState() => TextCastHomePageState();
 }
 
-class _TextCastHomePageState extends State<TextCastHomePage>
+class TextCastHomePageState extends State<TextCastHomePage>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const String _prefIpKey = 'pc_server_ip';
   static const int _discoveryPort = 8766;
@@ -123,6 +142,340 @@ class _TextCastHomePageState extends State<TextCastHomePage>
 
   late AnimationController _pulseController;
 
+  // File transfer & Desktop integrations
+  TransferProgress? _activeTransfer;
+  StreamSubscription? _senderSub;
+  StreamSubscription? _receiverSub;
+  StreamSubscription? _shareSub;
+  late FileSenderService _fileSenderService;
+  late FileReceiverService _fileReceiverService;
+  LocalServerService? _localServerService;
+  bool _isDragging = false;
+  bool _isContextMenuRegistered = false;
+
+  void _sendSocketMessage(dynamic message) {
+    if (Platform.isWindows && _localServerService != null && _localServerService!.isRunning) {
+      _localServerService!.broadcast(message);
+    } else {
+      _channel?.sink.add(message);
+    }
+  }
+
+  void _initFileTransferServices() {
+    _fileSenderService = FileSenderService(sendToSocket: _sendSocketMessage);
+    _fileReceiverService = FileReceiverService(sendToSocket: _sendSocketMessage);
+
+    _senderSub = _fileSenderService.progressStream.listen((prog) {
+      if (mounted) {
+        setState(() {
+          _activeTransfer = prog;
+        });
+        if (prog.state == TransferState.completed) {
+          _showSnackBar('Transfer completed successfully!');
+        } else if (prog.state == TransferState.failed) {
+          _showSnackBar(prog.errorMessage ?? 'Transfer failed', isError: true);
+        }
+      }
+    });
+
+    _receiverSub = _fileReceiverService.progressStream.listen((prog) {
+      if (mounted) {
+        setState(() {
+          _activeTransfer = prog;
+        });
+        if (prog.state == TransferState.completed) {
+          _showSnackBar(prog.currentFileName.isNotEmpty ? prog.currentFileName : 'Files received in Downloads/TextCast');
+        } else if (prog.state == TransferState.failed) {
+          _showSnackBar(prog.errorMessage ?? 'Receive failed', isError: true);
+        }
+      }
+    });
+  }
+
+  void _initDesktopServer() async {
+    if (!Platform.isWindows) return;
+
+    _localServerService = LocalServerService(
+      onClipboardReceived: (text) {
+        if (mounted) {
+          _handleIncomingTextFromPc(text);
+        }
+      },
+      onControlMessageReceived: (msg) {
+        _fileSenderService.handleControlMessage(msg);
+        _fileReceiverService.handleControlMessage(msg);
+      },
+      onBinaryChunkReceived: (bytes) {
+        _fileReceiverService.handleBinaryChunk(bytes);
+      },
+      onClientsChanged: (count) {
+        if (mounted) {
+          setState(() {
+            _connectionStatus = count > 0 ? ConnectionStatus.connected : ConnectionStatus.disconnected;
+          });
+        }
+      },
+      onLog: (log) {
+        debugPrint('[DesktopServer] $log');
+      },
+    );
+
+    await _localServerService!.start();
+    if (mounted) {
+      setState(() {
+        _connectionStatus = ConnectionStatus.connected;
+        _connectedServer = DiscoveredServer(
+          name: 'Windows Desktop Host',
+          ip: '127.0.0.1',
+          port: 8765,
+          lastSeen: DateTime.now(),
+        );
+      });
+    }
+  }
+
+  Future<void> _checkContextMenuStatus() async {
+    if (!Platform.isWindows) return;
+    final reg = await WindowsRegistryService.isContextMenuRegistered();
+    if (mounted) {
+      setState(() {
+        _isContextMenuRegistered = reg;
+      });
+    }
+  }
+
+  Future<void> _toggleContextMenu() async {
+    if (!Platform.isWindows) return;
+    if (_isContextMenuRegistered) {
+      await WindowsRegistryService.unregisterContextMenu();
+      _showSnackBar('Removed "Send to Phone" from Explorer menu');
+    } else {
+      await WindowsRegistryService.registerContextMenu();
+      _showSnackBar('Added "Send to Phone" to File Explorer menu!');
+    }
+    await _checkContextMenuStatus();
+  }
+
+  Future<void> handleExternalFiles(List<String> paths) async {
+    if (paths.isEmpty) return;
+
+    final isConnected = _connectionStatus == ConnectionStatus.connected ||
+        (Platform.isWindows && (_localServerService?.isRunning ?? false));
+
+    if (!isConnected) {
+      _showSnackBar('Not connected to peer. Waiting for connection...', isError: true);
+      return;
+    }
+
+    _showSnackBar('Sending ${paths.length} file/folder(s)...');
+    await _fileSenderService.startTransfer(paths);
+  }
+
+  Future<void> _pickAndSendFiles() async {
+    try {
+      final files = await FilePicker.pickFiles();
+      if (files.isNotEmpty) {
+        final validPaths = files.map((f) => f.path).whereType<String>().toList();
+        await handleExternalFiles(validPaths);
+      }
+    } catch (e) {
+      _showSnackBar('Error selecting files: $e', isError: true);
+    }
+  }
+
+  Future<void> _pickAndSendFolder() async {
+    try {
+      final folderPath = await FilePicker.getDirectoryPath();
+      if (folderPath != null && folderPath.isNotEmpty) {
+        await handleExternalFiles([folderPath]);
+      }
+    } catch (e) {
+      _showSnackBar('Error selecting folder: $e', isError: true);
+    }
+  }
+
+  void _initAndroidShareSheet() {
+    if (!Platform.isAndroid) return;
+    AndroidStorageShareService.init();
+    _checkInitialShare();
+    _shareSub = AndroidStorageShareService.onShareReceived.listen((items) {
+      if (mounted) {
+        _showShareModal(items);
+      }
+    });
+  }
+
+  Future<void> _checkInitialShare() async {
+    final items = await AndroidStorageShareService.getInitialSharedFiles();
+    if (items.isNotEmpty && mounted) {
+      _showShareModal(items);
+    }
+  }
+
+  void _showShareModal(List<SharedItem> items) {
+    if (items.isEmpty) return;
+
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isConnected = _connectionStatus == ConnectionStatus.connected;
+    final totalSize = items.fold<int>(0, (sum, i) => sum + i.size);
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: theme.scaffoldBackgroundColor,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: colorScheme.outline.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Icon(Icons.share_rounded, color: colorScheme.primary, size: 22),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Send to PC via TextCast',
+                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                      ),
+                      Text(
+                        '${items.length} item(s) • ${_formatBytes(totalSize)}',
+                        style: theme.textTheme.bodySmall?.copyWith(color: colorScheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 200),
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: items.length,
+                separatorBuilder: (_, _) => const Divider(height: 1),
+                itemBuilder: (context, idx) {
+                  final it = items[idx];
+                  return ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(
+                      it.type == 'text' ? Icons.text_snippet_rounded : Icons.insert_drive_file_rounded,
+                      color: colorScheme.primary,
+                    ),
+                    title: Text(
+                      it.name ?? it.text ?? 'Shared item',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: it.size > 0 ? Text(_formatBytes(it.size)) : null,
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Icon(
+                  isConnected ? Icons.check_circle_rounded : Icons.error_outline_rounded,
+                  size: 16,
+                  color: isConnected ? Colors.greenAccent : Colors.amberAccent,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  isConnected
+                      ? 'Target: ${_connectedServer?.name ?? "PC"} (${_connectedServer?.ip})'
+                      : 'Not connected to PC. Please connect first.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: isConnected ? Colors.greenAccent : Colors.amberAccent,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('Cancel'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  flex: 2,
+                  child: FilledButton.icon(
+                    onPressed: isConnected
+                        ? () {
+                            Navigator.pop(ctx);
+                            _streamSharedItems(items);
+                          }
+                        : null,
+                    icon: const Icon(Icons.bolt_rounded, size: 20),
+                    label: const Text('Stream to PC', style: TextStyle(fontWeight: FontWeight.bold)),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _streamSharedItems(List<SharedItem> items) async {
+    final textItems = items.where((i) => i.type == 'text' && (i.text?.isNotEmpty ?? false)).toList();
+    final fileItems = items.where((i) => i.type == 'file' && i.uri != null).toList();
+
+    for (final t in textItems) {
+      await _sendTextToPc(t.text!);
+    }
+
+    if (fileItems.isNotEmpty) {
+      final transferItems = fileItems.map((fi) => PreparedTransferItem(
+        relativePath: fi.name ?? 'shared_${DateTime.now().millisecondsSinceEpoch}',
+        size: fi.size,
+        openRead: () => AndroidStorageShareService.openUriStream(fi.uri!),
+      )).toList();
+
+      await _fileSenderService.startTransferWithItems(transferItems);
+    }
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
   @override
   void initState() {
     super.initState();
@@ -132,6 +485,15 @@ class _TextCastHomePageState extends State<TextCastHomePage>
       vsync: this,
       duration: const Duration(seconds: 2),
     )..repeat(reverse: true);
+
+    _initFileTransferServices();
+    if (Platform.isWindows) {
+      _initDesktopServer();
+      _checkContextMenuStatus();
+    }
+    if (Platform.isAndroid) {
+      _initAndroidShareSheet();
+    }
 
     _loadSavedIp();
     _checkAccessibilityStatus();
@@ -162,10 +524,17 @@ class _TextCastHomePageState extends State<TextCastHomePage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pulseController.dispose();
-    _stopWifiScan();
+    _stopWifiScan(updateState: false);
     _clipboardPollTimer?.cancel();
     _reconnectTimer?.cancel();
     _cleanupChannel();
+    _senderSub?.cancel();
+    _receiverSub?.cancel();
+    _shareSub?.cancel();
+    _fileSenderService.dispose();
+    _fileReceiverService.dispose();
+    _localServerService?.stop();
+    SingleInstanceService.dispose();
     _manualIpController.dispose();
     _quickSendController.dispose();
     super.dispose();
@@ -310,7 +679,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
           InternetAddress.anyIPv4,
           _discoveryPort,
           reuseAddress: true,
-          reusePort: true,
+          reusePort: !Platform.isWindows,
         );
         _beaconListenerSocket?.broadcastEnabled = true;
         _beaconListenerSocket?.listen((RawSocketEvent event) {
@@ -430,7 +799,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
     }
   }
 
-  void _stopWifiScan() {
+  void _stopWifiScan({bool updateState = true}) {
     _probeTimer?.cancel();
     _probeTimer = null;
     _cleanupTimer?.cancel();
@@ -443,10 +812,12 @@ class _TextCastHomePageState extends State<TextCastHomePage>
       _beaconListenerSocket?.close();
     } catch (_) {}
     _beaconListenerSocket = null;
-    if (mounted) {
+    if (updateState && mounted) {
       setState(() {
         _isScanning = false;
       });
+    } else {
+      _isScanning = false;
     }
   }
 
@@ -504,14 +875,32 @@ class _TextCastHomePageState extends State<TextCastHomePage>
       _channel = channel;
 
       _channelSubscription = channel.stream.listen(
-        (data) {
+        (dynamic data) {
           if (_connectionStatus != ConnectionStatus.connected) {
             setState(() {
               _connectionStatus = ConnectionStatus.connected;
             });
             _showSnackBar('Connected to $serverName ($ip)');
           }
-          _handleIncomingTextFromPc(data.toString());
+
+          if (data is List<int>) {
+            final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+            _fileReceiverService.handleBinaryChunk(bytes);
+          } else if (data is String) {
+            final trimmed = data.trim();
+            if (trimmed.startsWith('{') && (trimmed.contains('"cmd"') || trimmed.contains('"FILE_') || trimmed.contains('"TRANSFER_'))) {
+              try {
+                final map = jsonDecode(trimmed) as Map<String, dynamic>;
+                final cmd = map['cmd']?.toString() ?? '';
+                if (cmd.startsWith('FILE_') || cmd.startsWith('TRANSFER_')) {
+                  _fileSenderService.handleControlMessage(map);
+                  _fileReceiverService.handleControlMessage(map);
+                  return;
+                }
+              } catch (_) {}
+            }
+            _handleIncomingTextFromPc(trimmed);
+          }
         },
         onError: (error) {
           debugPrint('WebSocket error: $error');
@@ -664,6 +1053,219 @@ class _TextCastHomePageState extends State<TextCastHomePage>
 
   // ===================== UI BUILD =====================
 
+  Widget _buildTransferProgressCard(ThemeData theme, ColorScheme colorScheme) {
+    final transfer = _activeTransfer;
+    if (transfer == null || transfer.state == TransferState.idle) {
+      return const SizedBox.shrink();
+    }
+
+    final isDone = transfer.state == TransferState.completed ||
+        transfer.state == TransferState.failed ||
+        transfer.state == TransferState.cancelled;
+
+    String etaString = '';
+    if (!isDone && transfer.speedMBs > 0 && transfer.totalBytes > transfer.bytesTransferred) {
+      final remainingBytes = transfer.totalBytes - transfer.bytesTransferred;
+      final remainingSec = (remainingBytes / (1024 * 1024)) / transfer.speedMBs;
+      if (remainingSec < 60) {
+        etaString = '${remainingSec.toInt()}s left';
+      } else {
+        etaString = '${(remainingSec / 60).toInt()}m ${(remainingSec % 60).toInt()}s left';
+      }
+    }
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: transfer.state == TransferState.completed
+              ? Colors.greenAccent.withValues(alpha: 0.5)
+              : (transfer.state == TransferState.failed
+                  ? Colors.redAccent.withValues(alpha: 0.5)
+                  : colorScheme.primary.withValues(alpha: 0.4)),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    transfer.state == TransferState.completed
+                        ? Icons.check_circle_rounded
+                        : (transfer.state == TransferState.failed
+                            ? Icons.error_rounded
+                            : (transfer.state == TransferState.cancelled
+                                ? Icons.cancel_outlined
+                                : Icons.sync_rounded)),
+                    color: transfer.state == TransferState.completed
+                        ? Colors.greenAccent
+                        : (transfer.state == TransferState.failed
+                            ? Colors.redAccent
+                            : (transfer.state == TransferState.cancelled
+                                ? Colors.amberAccent
+                                : colorScheme.primary)),
+                    size: 22,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    transfer.state == TransferState.completed
+                        ? 'Transfer Complete'
+                        : (transfer.state == TransferState.failed
+                            ? 'Transfer Failed'
+                            : (transfer.state == TransferState.cancelled
+                                ? 'Transfer Cancelled'
+                                : 'Transferring ${transfer.currentFileIndex}/${transfer.totalFiles}')),
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                ],
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (transfer.state == TransferState.completed && Platform.isWindows)
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: const Icon(Icons.folder_open_rounded, size: 16),
+                      label: const Text('Open Folder', style: TextStyle(fontSize: 11)),
+                      onPressed: () {
+                        final userProfile = Platform.environment['USERPROFILE'] ?? 'C:\\Users\\Public';
+                        final dl = '$userProfile\\Downloads\\TextCast';
+                        Process.run('explorer.exe', [dl]);
+                      },
+                    ),
+                  if (!isDone)
+                    IconButton(
+                      icon: const Icon(Icons.cancel_rounded, size: 20),
+                      tooltip: 'Cancel Transfer',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () {
+                        _fileSenderService.cancel();
+                        _fileReceiverService.cancel();
+                      },
+                    )
+                  else
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      tooltip: 'Dismiss',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () {
+                        setState(() => _activeTransfer = null);
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          LinearProgressIndicator(
+            value: isDone ? 1.0 : transfer.progressPercentage,
+            backgroundColor: colorScheme.surfaceContainerHighest,
+            valueColor: AlwaysStoppedAnimation<Color>(
+              transfer.state == TransferState.completed
+                  ? Colors.greenAccent
+                  : (transfer.state == TransferState.failed ? Colors.redAccent : colorScheme.primary),
+            ),
+            borderRadius: BorderRadius.circular(4),
+            minHeight: 6,
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Text(
+                  transfer.currentFileName,
+                  style: theme.textTheme.bodySmall?.copyWith(color: colorScheme.onSurfaceVariant),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '${_formatBytes(transfer.bytesTransferred)} / ${_formatBytes(transfer.totalBytes)}'
+                ' • ${(transfer.progressPercentage * 100).toStringAsFixed(1)}%'
+                '${transfer.speedMBs > 0 ? " • ${transfer.speedMBs.toStringAsFixed(1)} MB/s" : ""}'
+                '${etaString.isNotEmpty ? " • $etaString" : ""}',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.bold,
+                  color: colorScheme.primary,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDropOverlay(ThemeData theme, ColorScheme colorScheme) {
+    return Positioned.fill(
+      child: Container(
+        color: Colors.black.withValues(alpha: 0.75),
+        child: Center(
+          child: Container(
+            margin: const EdgeInsets.all(32),
+            padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 48),
+            decoration: BoxDecoration(
+              color: colorScheme.surface.withValues(alpha: 0.95),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(
+                color: colorScheme.primary,
+                width: 3,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: colorScheme.primary.withValues(alpha: 0.4),
+                  blurRadius: 30,
+                  spreadRadius: 4,
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.cloud_upload_rounded,
+                  size: 72,
+                  color: colorScheme.primary,
+                ),
+                const SizedBox(height: 18),
+                Text(
+                  'Drop Files or Folders Here',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: colorScheme.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Transfer raw, zero-compression files directly to phone',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -671,7 +1273,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
     final isConnected = _connectionStatus == ConnectionStatus.connected;
     final isConnecting = _connectionStatus == ConnectionStatus.connecting;
 
-    return Scaffold(
+    final scaffold = Scaffold(
       appBar: AppBar(
         title: Row(
           children: [
@@ -695,6 +1297,16 @@ class _TextCastHomePageState extends State<TextCastHomePage>
           ],
         ),
         actions: [
+          if (Platform.isWindows)
+            IconButton(
+              icon: Icon(_isContextMenuRegistered
+                  ? Icons.playlist_add_check_rounded
+                  : Icons.playlist_add_rounded),
+              tooltip: _isContextMenuRegistered
+                  ? 'Explorer "Send to Phone" Menu is Active (Click to remove)'
+                  : 'Add "Send to Phone" to Windows Explorer Menu',
+              onPressed: _toggleContextMenu,
+            ),
           if (!isConnected)
             IconButton(
               icon: Icon(_isScanning ? Icons.sync_rounded : Icons.radar_rounded),
@@ -717,6 +1329,9 @@ class _TextCastHomePageState extends State<TextCastHomePage>
               _buildConnectedCard(theme, colorScheme)
             else
               _buildDiscoverySection(theme, colorScheme, isConnecting),
+
+            // Live Transfer Progress
+            _buildTransferProgressCard(theme, colorScheme),
 
             // History Header
             Padding(
@@ -773,6 +1388,26 @@ class _TextCastHomePageState extends State<TextCastHomePage>
         ),
       ),
     );
+
+    return DropTarget(
+      onDragEntered: (detail) {
+        setState(() => _isDragging = true);
+      },
+      onDragExited: (detail) {
+        setState(() => _isDragging = false);
+      },
+      onDragDone: (detail) {
+        setState(() => _isDragging = false);
+        final paths = detail.files.map((f) => f.path).toList();
+        handleExternalFiles(paths);
+      },
+      child: Stack(
+        children: [
+          scaffold,
+          if (_isDragging) _buildDropOverlay(theme, colorScheme),
+        ],
+      ),
+    );
   }
 
   Widget _buildConnectedCard(ThemeData theme, ColorScheme colorScheme) {
@@ -792,9 +1427,10 @@ class _TextCastHomePageState extends State<TextCastHomePage>
         child: Column(
           children: [
             Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
                 Container(
-                  padding: const EdgeInsets.all(12),
+                  padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
                     color: Colors.green.withValues(alpha: 0.15),
                     borderRadius: BorderRadius.circular(12),
@@ -802,54 +1438,59 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                   child: const Icon(
                     Icons.devices_rounded,
                     color: Colors.green,
-                    size: 26,
+                    size: 24,
                   ),
                 ),
-                const SizedBox(width: 14),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              serverName,
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.bold,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.green.withValues(alpha: 0.2),
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: const Text(
-                              'PC ↔ PHONE',
-                              style: TextStyle(
-                                fontSize: 9,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.green,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 3),
                       Text(
-                        '$serverIp:$serverPort',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontFamily: 'monospace',
-                          color: colorScheme.onSurfaceVariant,
+                        serverName,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '$serverIp:$serverPort',
+                          maxLines: 1,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontFamily: 'monospace',
+                            color: colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                     ],
                   ),
                 ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.green.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Text(
+                    'PC ↔ PHONE',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.green,
+                    ),
+                  ),
+                ),
+                const Spacer(),
                 OutlinedButton.icon(
                   onPressed: _disconnect,
                   style: OutlinedButton.styleFrom(
@@ -858,7 +1499,8 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10),
                     ),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    visualDensity: VisualDensity.compact,
                   ),
                   icon: const Icon(Icons.link_off_rounded, size: 16),
                   label: const Text('Disconnect', style: TextStyle(fontSize: 12)),
@@ -930,25 +1572,24 @@ class _TextCastHomePageState extends State<TextCastHomePage>
               ),
             ),
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.autorenew_rounded,
-                      size: 18,
-                      color: _autoSyncPhoneClipboard ? Colors.greenAccent : colorScheme.outline,
+                Icon(
+                  Icons.autorenew_rounded,
+                  size: 18,
+                  color: _autoSyncPhoneClipboard ? Colors.greenAccent : colorScheme.outline,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Auto-Sync Phone Copy to PC',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: _autoSyncPhoneClipboard ? colorScheme.onSurface : colorScheme.outline,
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Auto-Sync Phone Copy to PC',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: _autoSyncPhoneClipboard ? colorScheme.onSurface : colorScheme.outline,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
                 Switch(
                   value: _autoSyncPhoneClipboard,
@@ -988,6 +1629,67 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+
+            // High-Speed File & Folder Transfer Row
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _pickAndSendFiles,
+                    style: OutlinedButton.styleFrom(
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                    icon: const Icon(Icons.upload_file_rounded, size: 18),
+                    label: const Text('Send Files', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _pickAndSendFolder,
+                    style: OutlinedButton.styleFrom(
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                    icon: const Icon(Icons.drive_folder_upload_rounded, size: 18),
+                    label: const Text('Send Folder', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  ),
+                ),
+              ],
+            ),
+            if (Platform.isWindows) ...[
+              const SizedBox(height: 6),
+              InkWell(
+                onTap: _toggleContextMenu,
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        _isContextMenuRegistered ? Icons.check_circle_rounded : Icons.add_circle_outline_rounded,
+                        size: 14,
+                        color: _isContextMenuRegistered ? Colors.greenAccent : colorScheme.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        _isContextMenuRegistered
+                            ? 'Windows Explorer "Send to Phone" Active'
+                            : 'Enable Explorer Right-Click "Send to Phone"',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: _isContextMenuRegistered ? Colors.greenAccent : colorScheme.primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
 
             // Quick Send custom input
@@ -1340,10 +2042,16 @@ class _TextCastHomePageState extends State<TextCastHomePage>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
+              SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
                   Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -1354,6 +2062,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             Icon(
                               isFromPc ? Icons.laptop_chromebook_rounded : Icons.smartphone_rounded,
@@ -1383,6 +2092,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                     ],
                   ),
                   Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         '${item.text.length} chars',
@@ -1391,7 +2101,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                           fontSize: 11,
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 8),
                       // Beam to PC button
                       IconButton(
                         icon: const Icon(Icons.upload_rounded, size: 18),
@@ -1401,7 +2111,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                         constraints: const BoxConstraints(),
                         onPressed: () => _sendTextToPc(item.text),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 10),
                       // Copy to phone button
                       IconButton(
                         icon: const Icon(Icons.copy_rounded, size: 18),
@@ -1414,6 +2124,7 @@ class _TextCastHomePageState extends State<TextCastHomePage>
                     ],
                   ),
                 ],
+                ),
               ),
               const SizedBox(height: 8),
               SelectableText(

@@ -1,0 +1,20 @@
+Windows Registry Editor Version 5.00
+
+; ====================================================================
+; TextCast Explorer Context Menu: Send to Phone (Right Click Integration)
+; Adds "Send to Phone with TextCast" to files and directories
+; ====================================================================
+
+[HKEY_CURRENT_USER\Software\Classes\*\shell\TextCast]
+@="Send to Phone with TextCast"
+"Icon"="\"%USERPROFILE%\\Downloads\\TextCast\\TextCast.exe\""
+
+[HKEY_CURRENT_USER\Software\Classes\*\shell\TextCast\command]
+@="\"%USERPROFILE%\\Downloads\\TextCast\\TextCast.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\TextCast]
+@="Send to Phone with TextCast"
+"Icon"="\"%USERPROFILE%\\Downloads\\TextCast\\TextCast.exe\""
+
+[HKEY_CURRENT_USER\Software\Classes\Directory\shell\TextCast\command]
+@="\"%USERPROFILE%\\Downloads\\TextCast\\TextCast.exe\" \"%1\""

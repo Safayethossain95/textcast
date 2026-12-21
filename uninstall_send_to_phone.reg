@@ -1,0 +1,9 @@
+Windows Registry Editor Version 5.00
+
+; ====================================================================
+; TextCast Explorer Context Menu: Remove "Send to Phone with TextCast"
+; ====================================================================
+
+[-HKEY_CURRENT_USER\Software\Classes\*\shell\TextCast]
+
+[-HKEY_CURRENT_USER\Software\Classes\Directory\shell\TextCast]
