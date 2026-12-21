@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -140,20 +141,83 @@ def set_autostart(enable: bool) -> bool:
         return False
 
 
+def get_sendto_shortcut_path() -> str:
+    """Path to the TextCast shortcut inside Windows SendTo folder."""
+    appdata = os.environ.get("APPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Roaming"))
+    return os.path.join(appdata, "Microsoft", "Windows", "SendTo", "TextCast (Send to Phone).lnk")
+
+
+def is_sendto_enabled() -> bool:
+    """Check if TextCast shortcut exists in the Windows SendTo folder."""
+    return os.path.exists(get_sendto_shortcut_path())
+
+
+def set_sendto_shortcut(enable: bool) -> bool:
+    """Create or remove the TextCast shortcut in the Windows SendTo folder."""
+    lnk_path = get_sendto_shortcut_path()
+    try:
+        if not enable:
+            if os.path.exists(lnk_path):
+                os.remove(lnk_path)
+            return True
+
+        os.makedirs(os.path.dirname(lnk_path), exist_ok=True)
+        if getattr(sys, "frozen", False):
+            target = os.path.abspath(sys.executable)
+            arguments = ""
+            workdir = os.path.dirname(target)
+            icon_loc = f"{target},0"
+        else:
+            python_exe = os.path.abspath(sys.executable)
+            pythonw = os.path.join(os.path.dirname(python_exe), "pythonw.exe")
+            target = pythonw if os.path.exists(pythonw) else python_exe
+            script_path = os.path.abspath(__file__)
+            arguments = f'"{script_path}"'
+            workdir = os.path.dirname(script_path)
+            ico_path = os.path.join(workdir, "icon.ico")
+            icon_loc = f"{ico_path},0" if os.path.exists(ico_path) else f"{target},0"
+
+        def _ps_quote(s: str) -> str:
+            return s.replace("'", "''")
+
+        ps_script = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            f"$s = $ws.CreateShortcut('{_ps_quote(lnk_path)}'); "
+            f"$s.TargetPath = '{_ps_quote(target)}'; "
+            f"$s.Arguments = '{_ps_quote(arguments)}'; "
+            f"$s.WorkingDirectory = '{_ps_quote(workdir)}'; "
+            f"$s.IconLocation = '{_ps_quote(icon_loc)}'; "
+            "$s.Description = 'Send files or folders to Phone with TextCast'; "
+            "$s.Save()"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            check=True,
+            creationflags=creationflags,
+        )
+        return os.path.exists(lnk_path)
+    except Exception as e:
+        print(f"Error updating SendTo shortcut: {e}")
+        return False
+
+
 def is_context_menu_enabled() -> bool:
-    """Check if 'Send to Phone with TextCast' is in Windows Explorer context menu."""
+    """Check if 'Send to Phone with TextCast' is in Windows Explorer context menu or SendTo."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_SHELL_FILE_KEY, 0, winreg.KEY_READ) as key:
             val, _ = winreg.QueryValueEx(key, "")
-            return bool(val)
+            if val:
+                return True
     except FileNotFoundError:
-        return False
+        pass
     except Exception:
-        return False
+        pass
+    return is_sendto_enabled()
 
 
 def set_context_menu(enable: bool) -> bool:
-    """Add or remove 'Send to Phone with TextCast' in Windows Explorer context menu."""
+    """Add or remove 'Send to Phone with TextCast' in Explorer context menu and SendTo folder."""
     cmd = get_context_menu_command()
     icon_path = (
         os.path.abspath(sys.executable)
@@ -161,6 +225,7 @@ def set_context_menu(enable: bool) -> bool:
         else os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
     )
 
+    ok = True
     targets = [REG_SHELL_FILE_KEY, REG_SHELL_DIR_KEY]
     for key_path in targets:
         try:
@@ -182,8 +247,11 @@ def set_context_menu(enable: bool) -> bool:
                     pass
         except Exception as e:
             print(f"Error updating context menu registry for {key_path}: {e}")
-            return False
-    return True
+            ok = False
+
+    if not set_sendto_shortcut(enable):
+        ok = False
+    return ok
 
 
 def send_to_running_instance(paths: list, show_window: bool = True) -> bool:
@@ -1103,8 +1171,14 @@ class TextCastAppUI:
         self.root = root
         self.initial_paths = initial_paths or []
         self.root.title("TextCast Server - High-Speed Transfers & Clipboard Sync")
-        self.root.geometry("580x790")
-        self.root.minsize(520, 680)
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        win_h = max(460, int(screen_h * 0.60))
+        win_w = min(max(700, int(screen_w * 0.44)), max(700, screen_w - 80))
+        pos_x = max(0, (screen_w - win_w) // 2)
+        pos_y = max(0, (screen_h - win_h) // 2)
+        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.root.minsize(640, min(420, win_h))
         self.root.configure(bg="#161722")
 
         # Color palette
@@ -1135,6 +1209,9 @@ class TextCastAppUI:
             on_cancel=self.on_cancel_transfer,
             on_open_downloads=self.on_open_downloads,
         )
+
+        self._pending_ipc_paths = []
+        self._ipc_flush_job = None
 
         self.build_ui()
         self.setup_tray()
@@ -1196,9 +1273,94 @@ class TextCastAppUI:
             bg="#15362E",
         ).pack()
 
-        # Container frame
-        container = tk.Frame(self.root, bg=self.bg_color, padx=18, pady=12)
-        container.pack(fill="both", expand=True)
+        # Bottom Action Bar (packed before scroll area so it stays pinned at bottom)
+        bottom_bar = tk.Frame(self.root, bg="#1B1D2E", padx=20, pady=10)
+        bottom_bar.pack(fill="x", side="bottom")
+
+        hide_btn = tk.Button(
+            bottom_bar,
+            text="Hide to Notification Area",
+            font=("Segoe UI", 9, "bold"),
+            bg="#00ADB5",
+            fg="#FFFFFF",
+            activebackground="#008B91",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            command=self.hide_to_tray,
+        )
+        hide_btn.pack(side="left")
+
+        quit_btn = tk.Button(
+            bottom_bar,
+            text="Exit Server",
+            font=("Segoe UI", 9),
+            bg="#3F252E",
+            fg="#FF7A8A",
+            activebackground="#4E2E38",
+            activeforeground="#FF9AA6",
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            command=self.quit_app,
+        )
+        quit_btn.pack(side="right")
+
+        # Scrollable container frame for main cards
+        scroll_host = tk.Frame(self.root, bg=self.bg_color)
+        scroll_host.pack(fill="both", expand=True)
+
+        self.scroll_canvas = tk.Canvas(
+            scroll_host,
+            bg=self.bg_color,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.scroll_bar = ttk.Scrollbar(
+            scroll_host,
+            orient="vertical",
+            command=self.scroll_canvas.yview,
+        )
+        self.scroll_canvas.configure(yscrollcommand=self.scroll_bar.set)
+        self.scroll_canvas.pack(side="left", fill="both", expand=True)
+
+        container = tk.Frame(self.scroll_canvas, bg=self.bg_color, padx=18, pady=12)
+        self._canvas_window_id = self.scroll_canvas.create_window((0, 0), window=container, anchor="nw")
+
+        def _update_scrollbar():
+            bbox = self.scroll_canvas.bbox("all")
+            if not bbox:
+                return
+            self.scroll_canvas.configure(scrollregion=bbox)
+            content_h = bbox[3] - bbox[1]
+            canvas_h = self.scroll_canvas.winfo_height()
+            if content_h > canvas_h + 2:
+                if not self.scroll_bar.winfo_ismapped():
+                    self.scroll_bar.pack(side="right", fill="y")
+            else:
+                if self.scroll_bar.winfo_ismapped():
+                    self.scroll_bar.pack_forget()
+                    self.scroll_canvas.yview_moveto(0)
+
+        def _on_container_configure(event):
+            _update_scrollbar()
+
+        def _on_canvas_configure(event):
+            self.scroll_canvas.itemconfigure(self._canvas_window_id, width=event.width)
+            _update_scrollbar()
+
+        def _on_mousewheel(event):
+            if hasattr(self, "log_text") and event.widget == self.log_text:
+                return
+            if self.scroll_bar.winfo_ismapped():
+                self.scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        container.bind("<Configure>", _on_container_configure)
+        self.scroll_canvas.bind("<Configure>", _on_canvas_configure)
+        self.root.bind_all("<MouseWheel>", _on_mousewheel)
 
         # Card 1: Network & Connection Info
         card1 = self.create_card(container)
@@ -1501,42 +1663,6 @@ class TextCastAppUI:
         )
         self.log_text.pack(fill="both", expand=True)
 
-        # Bottom Action Bar
-        bottom_bar = tk.Frame(self.root, bg="#1B1D2E", padx=20, pady=10)
-        bottom_bar.pack(fill="x", side="bottom")
-
-        hide_btn = tk.Button(
-            bottom_bar,
-            text="Hide to Notification Area",
-            font=("Segoe UI", 9, "bold"),
-            bg="#00ADB5",
-            fg="#FFFFFF",
-            activebackground="#008B91",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            command=self.hide_to_tray,
-        )
-        hide_btn.pack(side="left")
-
-        quit_btn = tk.Button(
-            bottom_bar,
-            text="Exit Server",
-            font=("Segoe UI", 9),
-            bg="#3F252E",
-            fg="#FF7A8A",
-            activebackground="#4E2E38",
-            activeforeground="#FF9AA6",
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            command=self.quit_app,
-        )
-        quit_btn.pack(side="right")
-
     def create_card(self, parent):
         return tk.Frame(
             parent,
@@ -1698,9 +1824,27 @@ class TextCastAppUI:
             self.root.after(0, self._restore_window)
         elif cmd == "SEND_FILES":
             paths = msg.get("paths", [])
-            self.root.after(0, self._restore_window)
-            if paths:
-                self.root.after(100, lambda: self.handle_dropped_or_cli_paths(paths))
+            self.root.after(0, lambda p=paths: self._queue_ipc_paths(p))
+
+    def _queue_ipc_paths(self, paths: list):
+        for p in paths:
+            ap = os.path.abspath(p)
+            if os.path.exists(ap) and ap not in self._pending_ipc_paths:
+                self._pending_ipc_paths.append(ap)
+        if self._ipc_flush_job is not None:
+            try:
+                self.root.after_cancel(self._ipc_flush_job)
+            except Exception:
+                pass
+        self._ipc_flush_job = self.root.after(400, self._flush_ipc_paths)
+
+    def _flush_ipc_paths(self):
+        self._ipc_flush_job = None
+        if not self._pending_ipc_paths:
+            return
+        batch = list(self._pending_ipc_paths)
+        self._pending_ipc_paths.clear()
+        self.handle_dropped_or_cli_paths(batch)
 
     def hide_to_tray(self):
         self.root.withdraw()
