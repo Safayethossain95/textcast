@@ -1,21 +1,22 @@
 Windows Registry Editor Version 5.00
 
 ; ====================================================================
-; TextCast Explorer Context Menu: Send to Phone (Right Click Integration)
-; Adds "Send to Phone with TextCast" to files and folders
+; TextCast Explorer Context Menu: Send with TextCast (Win 10 / Win 11)
+; Adds "Send with TextCast" to files and folders
 ; Note: On Windows 11, classic entries appear under "Show more options"
-;       (Shift+F10). Enable inside TextCast UI to also add the SendTo menu.
+;       (Shift+F10). Running clipboard_server.exe also sets up the
+;       SendTo menu and the Windows 11 top-level sparse MSIX menu.
 ; ====================================================================
 
 [HKEY_CURRENT_USER\Software\Classes\*\shell\TextCast]
-@="Send to Phone with TextCast"
+@="Send with TextCast"
 "Icon"="D:\\Safayet\\Personal\\flutter\\textcast\\pc_server\\dist\\clipboard_server.exe,0"
 
 [HKEY_CURRENT_USER\Software\Classes\*\shell\TextCast\command]
 @="\"D:\\Safayet\\Personal\\flutter\\textcast\\pc_server\\dist\\clipboard_server.exe\" \"%1\""
 
 [HKEY_CURRENT_USER\Software\Classes\Directory\shell\TextCast]
-@="Send to Phone with TextCast"
+@="Send with TextCast"
 "Icon"="D:\\Safayet\\Personal\\flutter\\textcast\\pc_server\\dist\\clipboard_server.exe,0"
 
 [HKEY_CURRENT_USER\Software\Classes\Directory\shell\TextCast\command]

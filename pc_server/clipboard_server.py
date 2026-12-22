@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -320,11 +321,189 @@ def is_context_menu_enabled() -> bool:
     return is_sendto_enabled()
 
 
-def set_context_menu(enable: bool) -> bool:
-    """Add or remove 'Send to Phone with TextCast' in Explorer context menu and SendTo folder."""
+WIN11_SHELL_PKG_NAME = "TextCast.ShellExtension"
+CONTEXT_MENU_LABEL = "Send with TextCast"
+
+
+def is_windows_11() -> bool:
+    """Return True on Windows 11 (build 22000+)."""
+    try:
+        return sys.platform == "win32" and sys.getwindowsversion().build >= 22000
+    except Exception:
+        return False
+
+
+def get_shell_ext_source_dir() -> str:
+    """Locate bundled shell_ext directory (PyInstaller _MEIPASS or source tree)."""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(os.path.join(meipass, "shell_ext"))
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "shell_ext"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "shell_ext"))
+    for c in candidates:
+        if os.path.exists(os.path.join(c, "TextCastShellExt.msix")):
+            return c
+    return ""
+
+
+def get_shell_ext_runtime_root() -> str:
+    """Persistent writable location where sparse MSIX + COM host DLL are extracted."""
+    local_app = os.environ.get("LOCALAPPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Local"))
+    return os.path.join(local_app, "TextCast", "shell_ext_pkg")
+
+
+def prepare_win11_shell_ext_files() -> str:
+    """Extract bundled sparse MSIX payload and record the current exe path."""
+    src_dir = get_shell_ext_source_dir()
+    if not src_dir:
+        return ""
+    runtime_root = get_shell_ext_runtime_root()
+    dst_dir = os.path.join(runtime_root, "shell_ext")
+    try:
+        os.makedirs(dst_dir, exist_ok=True)
+        for root, _, files in os.walk(src_dir):
+            rel_root = os.path.relpath(root, src_dir)
+            # Never copy bulky dev build tools or private keys
+            if rel_root.startswith("tools") or rel_root.startswith("obj"):
+                continue
+            target_root = dst_dir if rel_root == "." else os.path.join(dst_dir, rel_root)
+            os.makedirs(target_root, exist_ok=True)
+            for fname in files:
+                if fname.endswith(".pfx") or fname.endswith(".pdb"):
+                    continue
+                src_file = os.path.join(root, fname)
+                dst_file = os.path.join(target_root, fname)
+                try:
+                    shutil.copy2(src_file, dst_file)
+                except PermissionError:
+                    # DLL may already be loaded by dllhost.exe; keep existing copy
+                    pass
+
+        # Write current executable path so COM handler always finds this exe on any PC
+        current_exe = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+        for hint in (
+            os.path.join(runtime_root, "exe_path.txt"),
+            os.path.join(dst_dir, "dist", "exe_path.txt"),
+        ):
+            os.makedirs(os.path.dirname(hint), exist_ok=True)
+            with open(hint, "w", encoding="utf-8") as f:
+                f.write(current_exe)
+
+        return dst_dir
+    except Exception as e:
+        print(f"Error preparing Win11 shell extension files: {e}")
+        return ""
+
+
+def is_win11_shell_ext_installed() -> bool:
+    """Check whether the TextCast sparse MSIX context menu package is registered."""
+    if not is_windows_11():
+        return False
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                f"if (Get-AppxPackage -Name '{WIN11_SHELL_PKG_NAME}' -ErrorAction SilentlyContinue) {{ 'YES' }} else {{ 'NO' }}"
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creationflags,
+        )
+        return "YES" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def is_win11_cert_trusted(cer_path: str) -> bool:
+    """Check if the local signing cert is already trusted in LocalMachine Root/TrustedPeople."""
+    if not os.path.exists(cer_path):
+        return False
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        ps = (
+            f"$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{cer_path.replace(chr(39), chr(39)*2)}'); "
+            "$t = $c.Thumbprint; "
+            "$r = Test-Path \"Cert:\\LocalMachine\\Root\\$t\"; "
+            "$p = Test-Path \"Cert:\\LocalMachine\\TrustedPeople\\$t\"; "
+            "if ($r -and $p) { 'YES' } else { 'NO' }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creationflags,
+        )
+        return "YES" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def install_win11_shell_ext(elevate: bool = False) -> bool:
+    """Register TextCast sparse MSIX for Windows 11 top-level right-click menu."""
+    dst_dir = prepare_win11_shell_ext_files()
+    if not dst_dir:
+        return False
+    runtime_root = get_shell_ext_runtime_root()
+    msix_path = os.path.join(dst_dir, "TextCastShellExt.msix")
+    cer_path = os.path.join(dst_dir, "cert", "TextCastDev.cer")
+    script_path = os.path.join(dst_dir, "install_top_level_menu.ps1")
+
+    if not os.path.exists(msix_path):
+        return False
+
+    try:
+        if is_win11_cert_trusted(cer_path):
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ps = (
+                f"Get-AppxPackage -Name '{WIN11_SHELL_PKG_NAME}' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue; "
+                f"Add-AppxPackage -Path '{msix_path.replace(chr(39), chr(39)*2)}' -ExternalLocation '{runtime_root.replace(chr(39), chr(39)*2)}'"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=creationflags,
+            )
+            return res.returncode == 0
+        elif elevate and os.path.exists(script_path):
+            params = f'-NoProfile -ExecutionPolicy Bypass -File "{script_path}"'
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", params, dst_dir, 1)
+            return rc > 32
+    except Exception as e:
+        print(f"Error installing Win11 shell extension: {e}")
+    return False
+
+
+def remove_win11_shell_ext() -> bool:
+    """Unregister TextCast sparse MSIX package."""
+    if not is_windows_11():
+        return True
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"Get-AppxPackage -Name '{WIN11_SHELL_PKG_NAME}' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=creationflags,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def set_context_menu(enable: bool, include_win11: bool = False) -> bool:
+    """Add or remove 'Send with TextCast' in Explorer classic menu (Win 10/11), SendTo, and optionally Win 11 top-level menu."""
     cmd = get_context_menu_command()
     icon_path = (
-        os.path.abspath(sys.executable)
+        f"{os.path.abspath(sys.executable)},0"
         if getattr(sys, "frozen", False)
         else os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
     )
@@ -335,8 +514,9 @@ def set_context_menu(enable: bool) -> bool:
         try:
             if enable:
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as k:
-                    winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "Send to Phone with TextCast")
-                    if os.path.exists(icon_path):
+                    winreg.SetValueEx(k, "", 0, winreg.REG_SZ, CONTEXT_MENU_LABEL)
+                    icon_file = icon_path.split(",")[0]
+                    if os.path.exists(icon_file):
                         winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon_path)
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path + r"\command") as k_cmd:
                     winreg.SetValueEx(k_cmd, "", 0, winreg.REG_SZ, cmd)
@@ -355,7 +535,30 @@ def set_context_menu(enable: bool) -> bool:
 
     if not set_sendto_shortcut(enable):
         ok = False
+
+    if include_win11 and is_windows_11():
+        if enable:
+            install_win11_shell_ext(elevate=True)
+        else:
+            remove_win11_shell_ext()
     return ok
+
+
+def is_win11_prompt_dismissed() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PREFS_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "SkipWin11MenuPrompt")
+            return bool(val)
+    except Exception:
+        return False
+
+
+def set_win11_prompt_dismissed(dismissed: bool) -> None:
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_PREFS_KEY) as key:
+            winreg.SetValueEx(key, "SkipWin11MenuPrompt", 0, winreg.REG_DWORD, 1 if dismissed else 0)
+    except Exception:
+        pass
 
 
 def send_to_running_instance(paths: list, show_window: bool = True) -> bool:
@@ -1677,9 +1880,50 @@ class TextCastAppUI:
 
         self.log(f"TextCast started on {self.server.hostname} ({self.server.local_ip})")
 
+        # Automatically ensure 'Send with TextCast' is registered in primary right-click menu
+        # (Win 10 classic + Win 11 SendTo + Win 11 top-level sparse MSIX)
+        threading.Thread(target=self._auto_register_context_menus, daemon=True).start()
+
         # Process any initial CLI arguments passed on startup
         if self.initial_paths:
             self.root.after(400, lambda: self.handle_dropped_or_cli_paths(self.initial_paths))
+
+    def _auto_register_context_menus(self):
+        try:
+            set_context_menu(True, include_win11=False)
+            self.root.after(0, lambda: self.context_menu_var.set(True))
+            if is_windows_11():
+                dst_dir = prepare_win11_shell_ext_files()
+                if not dst_dir:
+                    return
+                if is_win11_shell_ext_installed():
+                    self.log_from_thread("[*] Windows 11 top-level right-click menu is active.")
+                    return
+                cer_path = os.path.join(dst_dir, "cert", "TextCastDev.cer")
+                if is_win11_cert_trusted(cer_path):
+                    if install_win11_shell_ext(elevate=False):
+                        self.log_from_thread("[*] Registered 'Send with TextCast' in Windows 11 top-level menu.")
+                elif not is_win11_prompt_dismissed():
+                    self.root.after(800, self._prompt_install_win11_menu)
+        except Exception as e:
+            self.log_from_thread(f"Context menu setup info: {e}")
+
+    def _prompt_install_win11_menu(self):
+        try:
+            yes = messagebox.askyesno(
+                "TextCast Right-Click Menu (Windows 11)",
+                "Add 'Send with TextCast' directly to the top-level Windows 11 right-click menu?\n\n"
+                "(Requires a one-time Administrator approval to trust TextCast's local package.)",
+                parent=self.root,
+            )
+            if yes:
+                set_win11_prompt_dismissed(False)
+                if install_win11_shell_ext(elevate=True):
+                    self.log("[*] Launched Windows 11 top-level menu installer.")
+            else:
+                set_win11_prompt_dismissed(True)
+        except Exception:
+            pass
 
     def build_ui(self):
         # Header banner
@@ -2201,7 +2445,9 @@ class TextCastAppUI:
 
     def on_toggle_context_menu(self):
         enabled = self.context_menu_var.get()
-        success = set_context_menu(enabled)
+        if enabled:
+            set_win11_prompt_dismissed(False)
+        success = set_context_menu(enabled, include_win11=True)
         if success:
             state_str = "enabled" if enabled else "disabled"
             self.log(f"Windows Explorer context menu {state_str}.")

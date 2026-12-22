@@ -110,13 +110,35 @@ namespace TextCastShellExt
         private static string GetExePath()
         {
             string dllDir = Path.GetDirectoryName(typeof(TextCastExplorerCommand).Assembly.Location) ?? "";
+
+            // 1. Dynamic path written by clipboard_server.exe on startup (works from any folder/PC)
+            try
+            {
+                string[] pathHints =
+                {
+                    Path.Combine(dllDir, "exe_path.txt"),
+                    Path.GetFullPath(Path.Combine(dllDir, "..", "..", "exe_path.txt"))
+                };
+                foreach (var hint in pathHints)
+                {
+                    if (File.Exists(hint))
+                    {
+                        string saved = File.ReadAllText(hint).Trim();
+                        if (!string.IsNullOrEmpty(saved) && File.Exists(saved))
+                            return saved;
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Relative fallbacks (repo layout or packaged layout)
             string candidate = Path.GetFullPath(Path.Combine(dllDir, "..", "..", "dist", "clipboard_server.exe"));
             if (File.Exists(candidate))
                 return candidate;
             string sibling = Path.Combine(dllDir, "clipboard_server.exe");
             if (File.Exists(sibling))
                 return sibling;
-            return @"D:\Safayet\Personal\flutter\textcast\pc_server\dist\clipboard_server.exe";
+            return candidate;
         }
 
         private static string GetIconPath()
