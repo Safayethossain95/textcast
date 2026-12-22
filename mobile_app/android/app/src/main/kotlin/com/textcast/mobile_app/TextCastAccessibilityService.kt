@@ -28,6 +28,34 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
     private var lastSelectionToolbarMs: Long = 0L
     private var overlayInFlight = false
     private var activeOverlayView: View? = null
+    private var pendingRetryRunnable: Runnable? = null
+
+    private fun isFacebookPackage(pkg: String): Boolean {
+        return pkg == "com.facebook.katana" ||
+            pkg == "com.facebook.lite" ||
+            pkg == "com.facebook.orca"
+    }
+
+    private fun isCopiedSignal(text: String): Boolean {
+        if (text.contains("pasted from your clipboard") || text.contains("textcast pasted")) {
+            return false
+        }
+        return text.contains("copied") ||
+            text.contains("clipboard") ||
+            text.contains("link copied") ||
+            text.contains("text copied") ||
+            text.contains("কপি")
+    }
+
+    private fun scheduleFacebookRetry(delayMs: Long = 750L) {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingRetryRunnable = null
+            triggerClipboardRead(isRetry = true)
+        }
+        pendingRetryRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
 
     companion object {
         @Volatile
@@ -89,6 +117,11 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
                     eventText.contains("bouncer") ||
                     eventText.contains("app list") ||
                     eventText.contains("recent")
+                val looksLikeUrlPreview = eventText.contains("http://") ||
+                    eventText.contains("https://") ||
+                    eventText.contains("www.") ||
+                    eventText.contains(".com/") ||
+                    eventText.contains("fb.watch")
                 val isClipboardOverlayEvent = pkg == "com.android.systemui" && (
                     cls.contains("clipboard") ||
                         eventText.contains("copied") ||
@@ -96,15 +129,30 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
                         eventText.contains("কপি") ||
                         eventText.contains("ticking") ||
                         (isSysUiOverlay && recentlyOpenedSelection) ||
-                        (isSysUiOverlay && !isNonClipboardSysUi && eventText.isBlank())
+                        (isSysUiOverlay && !isNonClipboardSysUi && eventText.isBlank()) ||
+                        (isSysUiOverlay && !isNonClipboardSysUi && looksLikeUrlPreview) ||
+                        (isSysUiOverlay && !isNonClipboardSysUi && hasClipboardOverlayWindow())
                     )
+                if (pkg == "com.android.systemui" && isSysUiOverlay && !isNonClipboardSysUi) {
+                    Log.i(tag, "SysUI FrameLayout: matched=$isClipboardOverlayEvent text='$eventText'")
+                }
                 if (isClipboardOverlayEvent) {
                     lastSelectionToolbarMs = 0L
                     Log.i(tag, "SystemUI clipboard overlay detected: cls=$cls text=$eventText")
                     mainHandler.postDelayed({ triggerClipboardRead() }, 120L)
+                } else if (isCopiedSignal(eventText)) {
+                    // Additive: catch in-app copy snackbars/banners (e.g. Facebook "Link copied" / "Copied to clipboard")
+                    Log.i(tag, "In-app copy state detected: pkg=$pkg cls=$cls text=$eventText")
+                    mainHandler.postDelayed({ triggerClipboardRead() }, 200L)
+                    if (isFacebookPackage(pkg)) {
+                        scheduleFacebookRetry(800L)
+                    }
                 }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                if (isFacebookPackage(pkg)) {
+                    Log.i(tag, "FB click: cls=$cls text='$eventText'")
+                }
                 if (eventText.contains("copy") ||
                     eventText.contains("copied") ||
                     eventText.contains("clipboard") ||
@@ -114,6 +162,21 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
                 ) {
                     Log.i(tag, "Copy click detected: pkg=$pkg text=$eventText")
                     mainHandler.postDelayed({ triggerClipboardRead() }, 200L)
+                    // Facebook (Litho/React Native) often writes to clipboard asynchronously after click
+                    if (isFacebookPackage(pkg)) {
+                        scheduleFacebookRetry(850L)
+                    }
+                }
+            }
+            AccessibilityEvent.TYPE_ANNOUNCEMENT -> {
+                // Facebook and other custom-UI apps announce "Copied to clipboard" / "Link copied"
+                // via announceForAccessibility(), which fires TYPE_ANNOUNCEMENT instead of a toast.
+                if (isCopiedSignal(eventText) || eventText.contains("copy")) {
+                    Log.i(tag, "Copy announcement detected: pkg=$pkg text=$eventText")
+                    mainHandler.postDelayed({ triggerClipboardRead() }, 180L)
+                    if (isFacebookPackage(pkg)) {
+                        scheduleFacebookRetry(850L)
+                    }
                 }
             }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
@@ -127,6 +190,9 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
                 ) {
                     Log.i(tag, "Copy notification detected: pkg=$pkg text=$eventText")
                     mainHandler.postDelayed({ triggerClipboardRead() }, 150L)
+                    if (isFacebookPackage(pkg)) {
+                        scheduleFacebookRetry(850L)
+                    }
                 }
             }
         }
@@ -152,9 +218,9 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
         mainHandler.post { triggerClipboardRead() }
     }
 
-    private fun triggerClipboardRead() {
+    private fun triggerClipboardRead(isRetry: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastTriggerTimeMs < MIN_SYNC_INTERVAL_MS || overlayInFlight) {
+        if ((!isRetry && now - lastTriggerTimeMs < MIN_SYNC_INTERVAL_MS) || overlayInFlight) {
             return
         }
         lastTriggerTimeMs = now
@@ -310,6 +376,7 @@ class TextCastAccessibilityService : AccessibilityService(), ClipboardManager.On
     }
 
     override fun onDestroy() {
+        pendingRetryRunnable = null
         mainHandler.removeCallbacksAndMessages(null)
         removeActiveOverlay()
         clipboardManager?.removePrimaryClipChangedListener(this)
